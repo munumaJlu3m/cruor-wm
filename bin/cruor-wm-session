@@ -1,6 +1,12 @@
 #!/bin/sh
 set -eu
 
+if [ -z "${LANG:-}" ] || [ "$LANG" = "C" ]; then
+    export LANG="C.UTF-8"
+fi
+export XDG_CURRENT_DESKTOP=cruorwm
+export XDG_SESSION_TYPE=wayland
+
 CFG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 if [ ! -f "$CFG_HOME/cruor-wm/theme.conf" ]; then
     cruor-theme crimson-noir >/dev/null 2>&1 || true

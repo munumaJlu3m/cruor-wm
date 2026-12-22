@@ -54,7 +54,7 @@ apply_theme() {
 font=DejaVu Sans Mono:size=10.5
 pad=10x10
 
-[colors]
+[colors-dark]
 background=${bg#\#}
 foreground=${fg#\#}
 regular0=${bar_bg#\#}
