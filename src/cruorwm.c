@@ -552,16 +552,15 @@ static void arrange_workspace(struct cruor_server *server) {
     struct cruor_output *out = primary_output(server);
     if (!out) return;
 
-    struct wlr_box area = out->usable_area;
-    if (area.width <= 0 || area.height <= 0) {
-        int ow, oh;
-        wlr_output_effective_resolution(out->wlr_output, &ow, &oh);
-        area = (struct wlr_box){0, 0, ow, oh};
-    }
-
-    // Fullscreen views cover full output
     int ow, oh;
     wlr_output_effective_resolution(out->wlr_output, &ow, &oh);
+
+    struct wlr_box ob = {0};
+    wlr_output_layout_get_box(out->server->output_layout, out->wlr_output, &ob);
+    struct wlr_box area = out->usable_area;
+    if (area.width <= 0 || area.height <= 0) {
+        area = ob;
+    }
 
     struct cruor_view *tiled[64];
     int n_tiled = 0;
@@ -569,7 +568,7 @@ static void arrange_workspace(struct cruor_server *server) {
     wl_list_for_each(v, &server->views, link) {
         if (!v->mapped || v->override_redirect || v->workspace != server->current_ws) continue;
         if (v->fullscreen) {
-            view_configure_geom(v, 0, 0, ow, oh);
+            view_configure_geom(v, ob.x, ob.y, ow, oh);
             wlr_scene_node_raise_to_top(&v->tree->node);
             continue;
         }
@@ -613,13 +612,13 @@ static void arrange_workspace(struct cruor_server *server) {
 }
 
 static void arrange_output(struct cruor_output *out) {
-    int ow, oh;
-    wlr_output_effective_resolution(out->wlr_output, &ow, &oh);
-    struct wlr_box full = {0, 0, ow, oh};
+    struct wlr_box full = {0};
+    wlr_output_layout_get_box(out->server->output_layout, out->wlr_output, &full);
     struct wlr_box usable = full;
 
     if (out->bg_rect) {
-        wlr_scene_rect_set_size(out->bg_rect, ow, oh);
+        wlr_scene_node_set_position(&out->bg_rect->node, full.x, full.y);
+        wlr_scene_rect_set_size(out->bg_rect, full.width, full.height);
     }
 
     static const enum zwlr_layer_shell_v1_layer order[4] = {
@@ -634,6 +633,7 @@ static void arrange_output(struct cruor_output *out) {
             struct cruor_layer *l;
             wl_list_for_each(l, &server->layers, link) {
                 if (l->layer_surface->output != out->wlr_output) continue;
+                if (!l->layer_surface->initialized) continue;
                 if (l->layer_surface->current.layer != order[li]) continue;
                 bool excl = (l->layer_surface->current.exclusive_zone > 0);
                 if ((pass == 0 && excl) || (pass == 1 && !excl)) {
@@ -1368,11 +1368,6 @@ static void server_new_layer_surface(struct wl_listener *listener, void *data) {
     wl_signal_add(&ls->surface->events.commit, &l->surface_commit);
     l->destroy.notify = layer_handle_destroy;
     wl_signal_add(&ls->events.destroy, &l->destroy);
-
-    struct cruor_output *out;
-    wl_list_for_each(out, &server->outputs, link) {
-        if (out->wlr_output == ls->output) arrange_output(out);
-    }
 }
 
 // ---------- XWayland ----------
