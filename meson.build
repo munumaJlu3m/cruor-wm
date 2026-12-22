@@ -1,0 +1,99 @@
+project('cruor-wm', 'c',
+  version: '0.1.0',
+  license: 'MIT',
+  default_options: [
+    'c_std=c99',
+    'warning_level=2',
+    'werror=false',
+  ],
+)
+
+add_project_arguments(['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L'], language: 'c')
+
+wlroots = dependency('wlroots-0.20')
+wayland_server = dependency('wayland-server')
+wayland_client = dependency('wayland-client')
+wayland_protos = dependency('wayland-protocols')
+xkbcommon = dependency('xkbcommon')
+cairo = dependency('cairo')
+pangocairo = dependency('pangocairo')
+pixman = dependency('pixman-1')
+
+wayland_scanner = find_program('wayland-scanner')
+
+xdg_shell_xml = files('protocols/xdg-shell.xml')
+layer_shell_xml = files('protocols/wlr-layer-shell-unstable-v1.xml')
+
+xdg_shell_header = custom_target('xdg-shell-client-protocol.h',
+  input: xdg_shell_xml,
+  output: 'xdg-shell-client-protocol.h',
+  command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+xdg_shell_code = custom_target('xdg-shell-protocol.c',
+  input: xdg_shell_xml,
+  output: 'xdg-shell-protocol.c',
+  command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+xdg_shell_server_header = custom_target('xdg-shell-protocol.h',
+  input: xdg_shell_xml,
+  output: 'xdg-shell-protocol.h',
+  command: [wayland_scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+layer_shell_server_header = custom_target('wlr-layer-shell-unstable-v1-protocol.h',
+  input: layer_shell_xml,
+  output: 'wlr-layer-shell-unstable-v1-protocol.h',
+  command: [wayland_scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
+)
+layer_shell_client_header = custom_target('wlr-layer-shell-unstable-v1-client-protocol.h',
+  input: layer_shell_xml,
+  output: 'wlr-layer-shell-unstable-v1-client-protocol.h',
+  command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+layer_shell_code = custom_target('wlr-layer-shell-unstable-v1-protocol.c',
+  input: layer_shell_xml,
+  output: 'wlr-layer-shell-unstable-v1-protocol.c',
+  command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
+
+xwayland_opt = get_option('xwayland')
+cc = meson.get_compiler('c')
+have_xwayland = false
+if xwayland_opt.allowed()
+  have_xwayland = cc.has_header('wlr/xwayland/xwayland.h', dependencies: wlroots)
+endif
+
+wm_c_args = []
+if have_xwayland
+  wm_c_args += ['-DHAVE_XWAYLAND=1']
+endif
+
+executable('cruorwm',
+  ['src/cruorwm.c', 'src/theme.c', xdg_shell_server_header, layer_shell_server_header],
+  dependencies: [wlroots, wayland_server, xkbcommon, pixman],
+  c_args: wm_c_args,
+  install: true,
+)
+
+executable('cruorbar',
+  ['src/cruorbar.c', 'src/theme.c', layer_shell_client_header, layer_shell_code, xdg_shell_header, xdg_shell_code],
+  dependencies: [wayland_client, cairo, pangocairo],
+  install: true,
+)
+
+install_data([
+  'themes/crimson-noir.conf',
+  'themes/forest-abyss.conf',
+  'themes/midnight-slate.conf',
+  'themes/amber-ember.conf',
+  'themes/plum-obsidian.conf',
+], install_dir: join_paths(get_option('datadir'), 'cruor-wm', 'themes'))
+
+install_data('fastfetch/logo.txt',
+  install_dir: join_paths(get_option('datadir'), 'cruor-wm', 'fastfetch'))
+
+install_data(['bin/cruor-theme', 'bin/cruor-wm-session'],
+  install_dir: get_option('bindir'),
+  install_mode: 'rwxr-xr-x')
+
+install_data('data/cruorwm.desktop',
+  install_dir: join_paths(get_option('datadir'), 'wayland-sessions'))

@@ -1,0 +1,220 @@
+#!/bin/sh
+set -eu
+
+THEME_DIR="/usr/share/cruor-wm/themes"
+CFG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+WM_CFG="$CFG_HOME/cruor-wm"
+FOOT_CFG="$CFG_HOME/foot"
+FUZZEL_CFG="$CFG_HOME/fuzzel"
+FASTFETCH_CFG="$CFG_HOME/fastfetch"
+LABWC_CFG="$CFG_HOME/labwc"
+
+list_themes() {
+    for f in "$THEME_DIR"/*.conf; do
+        [ -f "$f" ] && basename "$f" .conf
+    done
+}
+
+apply_theme() {
+    name="$1"
+    src="$THEME_DIR/${name}.conf"
+    if [ ! -f "$src" ]; then
+        echo "Unknown theme: $name" >&2
+        list_themes >&2
+        exit 1
+    fi
+
+    bg=""; bar_bg=""; surface=""; border_active=""; border_inactive=""; accent=""; fg=""; fg_dim=""
+    gap=8; border_width=2; bar_height=28
+    while IFS='=' read -r k v; do
+        k="$(printf '%s' "$k" | tr -d ' \t')"
+        v="$(printf '%s' "$v" | tr -d ' \t')"
+        [ -z "$k" ] && continue
+        case "$k" in
+            bg) bg="$v" ;;
+            bar_bg) bar_bg="$v" ;;
+            surface) surface="$v" ;;
+            border_active) border_active="$v" ;;
+            border_inactive) border_inactive="$v" ;;
+            accent) accent="$v" ;;
+            fg) fg="$v" ;;
+            fg_dim) fg_dim="$v" ;;
+            gap) gap="$v" ;;
+            border_width) border_width="$v" ;;
+            bar_height) bar_height="$v" ;;
+        esac
+    done < "$src"
+
+    mkdir -p "$WM_CFG" "$FOOT_CFG" "$FUZZEL_CFG" "$FASTFETCH_CFG" "$LABWC_CFG"
+    cp -f "$src" "$WM_CFG/theme.conf"
+    printf '%s\n' "$name" > "$WM_CFG/current"
+
+    cat > "$FOOT_CFG/foot.ini" <<EOF
+[main]
+font=DejaVu Sans Mono:size=10.5
+pad=10x10
+
+[colors]
+background=${bg#\#}
+foreground=${fg#\#}
+regular0=${bar_bg#\#}
+regular1=${accent#\#}
+regular2=${border_active#\#}
+regular3=${accent#\#}
+regular4=${border_active#\#}
+regular5=${accent#\#}
+regular6=${fg#\#}
+regular7=${fg#\#}
+bright0=${fg_dim#\#}
+bright7=${fg#\#}
+EOF
+
+    cat > "$FUZZEL_CFG/fuzzel.ini" <<EOF
+[main]
+font=DejaVu Sans Mono:size=10.5
+terminal=foot
+prompt="> "
+width=38
+lines=10
+horizontal-pad=16
+vertical-pad=12
+inner-pad=6
+
+[colors]
+background=${bar_bg#\#}f2
+text=${fg#\#}ff
+match=${accent#\#}ff
+selection=${surface#\#}ff
+selection-text=${fg#\#}ff
+selection-match=${accent#\#}ff
+border=${border_active#\#}ff
+
+[border]
+width=2
+radius=0
+EOF
+
+    # Map hex accent to closest clean ANSI color code for fastfetch title/keys
+    ff_ansi="31"
+    case "$name" in
+        forest-abyss) ff_ansi="32" ;;
+        midnight-slate) ff_ansi="34" ;;
+        amber-ember) ff_ansi="33" ;;
+        plum-obsidian) ff_ansi="35" ;;
+        *) ff_ansi="31" ;;
+    esac
+
+    cat > "$FASTFETCH_CFG/config.jsonc" <<EOF
+{
+  "\$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
+  "logo": {
+    "type": "file",
+    "source": "/usr/share/cruor-wm/fastfetch/logo.txt",
+    "color": {
+      "1": "${ff_ansi}"
+    },
+    "padding": {
+      "top": 1,
+      "left": 2,
+      "right": 3
+    }
+  },
+  "display": {
+    "separator": "  ",
+    "color": {
+      "keys": "${ff_ansi}",
+      "title": "1;${ff_ansi}"
+    }
+  },
+  "modules": [
+    "title",
+    "separator",
+    "os",
+    "kernel",
+    "uptime",
+    "packages",
+    "wm",
+    "terminal",
+    "memory"
+  ]
+}
+EOF
+
+    cat > "$LABWC_CFG/themerc" <<EOF
+border.width: $border_width
+window.active.border.color: $border_active
+window.inactive.border.color: $border_inactive
+window.active.title.bg.color: $bar_bg
+window.inactive.title.bg.color: $bg
+window.active.label.text.color: $fg
+window.inactive.label.text.color: $fg_dim
+menu.items.bg.color: $bar_bg
+menu.items.text.color: $fg
+menu.items.active.bg.color: $surface
+menu.items.active.text.color: $accent
+EOF
+
+    # Live reload running cruorwm / cruorbar / labwc if active
+    sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/cruorwm.sock"
+    if [ -S "$sock" ] && command -v python3 >/dev/null 2>&1; then
+        python3 - "$sock" <<'PY' 2>/dev/null || true
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+s.sendall(b"reload\n")
+s.close()
+PY
+    fi
+    pkill -USR1 cruorbar 2>/dev/null || true
+    pkill -HUP cruorwm 2>/dev/null || true
+    if pgrep -x labwc >/dev/null 2>&1; then
+        labwc --reconfigure 2>/dev/null || true
+    fi
+}
+
+cmd="${1:-}"
+case "$cmd" in
+    list|--list|-l)
+        list_themes
+        ;;
+    current|--current)
+        if [ -f "$WM_CFG/current" ]; then
+            cat "$WM_CFG/current"
+        else
+            echo "crimson-noir"
+        fi
+        ;;
+    next|--next)
+        cur="crimson-noir"
+        [ -f "$WM_CFG/current" ] && cur="$(cat "$WM_CFG/current")"
+        set -- $(list_themes)
+        first="$1"
+        found=0
+        next=""
+        for t in "$@"; do
+            if [ "$found" -eq 1 ]; then
+                next="$t"
+                break
+            fi
+            [ "$t" = "$cur" ] && found=1
+        done
+        [ -z "$next" ] && next="$first"
+        apply_theme "$next"
+        ;;
+    menu|--menu)
+        if command -v fuzzel >/dev/null 2>&1; then
+            choice="$(list_themes | fuzzel --dmenu --prompt='theme > ' || true)"
+            [ -n "$choice" ] && apply_theme "$choice"
+        fi
+        ;;
+    set)
+        [ -n "${2:-}" ] || { echo "Usage: cruor-theme set <name>" >&2; exit 1; }
+        apply_theme "$2"
+        ;;
+    ""|--help|-h)
+        echo "Usage: cruor-theme <list|current|next|menu|set <name>|<name>>"
+        ;;
+    *)
+        apply_theme "$cmd"
+        ;;
+esac

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=cruorwm
+Comment=CruorLinux minimal tiling Wayland compositor + cruorbar
+Exec=cruor-wm-session
+Type=Application
+DesktopNames=cruorwm;wlroots

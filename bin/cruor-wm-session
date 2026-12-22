@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+
+CFG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+if [ ! -f "$CFG_HOME/cruor-wm/theme.conf" ]; then
+    cruor-theme crimson-noir >/dev/null 2>&1 || true
+fi
+
+if [ -x /etc/xdg/labwc/autostart ]; then
+    :
+fi
+
+# Start audio stack cleanly per Wayland session (0 MB overhead in TTY)
+if [ -f "$HOME/.config/labwc/autostart" ]; then
+    sh "$HOME/.config/labwc/autostart" &
+elif [ -f /etc/xdg/labwc/autostart ]; then
+    sh /etc/xdg/labwc/autostart &
+fi
+
+exec /usr/bin/cruorwm -s /usr/bin/cruorbar
