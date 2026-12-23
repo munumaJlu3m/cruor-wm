@@ -44,12 +44,14 @@ void cruor_config_defaults(struct cruor_config *cfg) {
 
     add_bind(cfg, true, 0, XKB_KEY_Return, CRUOR_ACT_EXEC, 0, "foot");
     add_bind(cfg, true, WLR_MODIFIER_SHIFT, XKB_KEY_Return, CRUOR_ACT_MASTER_PROMOTE, 0, NULL);
-    add_bind(cfg, true, 0, XKB_KEY_d, CRUOR_ACT_EXEC, 0, "fuzzel");
+    add_bind(cfg, true, 0, XKB_KEY_f, CRUOR_ACT_EXEC, 0, "fuzzel");
+    add_bind(cfg, true, 0, XKB_KEY_b, CRUOR_ACT_EXEC, 0, "cruor-browser");
     add_bind(cfg, true, 0, XKB_KEY_t, CRUOR_ACT_EXEC, 0, "cruor-theme menu");
+    add_bind(cfg, true, 0, XKB_KEY_n, CRUOR_ACT_THEME_NEXT, 0, NULL);
     add_bind(cfg, true, 0, XKB_KEY_q, CRUOR_ACT_CLOSE, 0, NULL);
     add_bind(cfg, true, 0, XKB_KEY_F4, CRUOR_ACT_CLOSE, 0, NULL);
     add_bind(cfg, true, 0, XKB_KEY_space, CRUOR_ACT_TOGGLE_FLOAT, 0, NULL);
-    add_bind(cfg, true, 0, XKB_KEY_f, CRUOR_ACT_FULLSCREEN, 0, NULL);
+    add_bind(cfg, true, WLR_MODIFIER_SHIFT, XKB_KEY_f, CRUOR_ACT_FULLSCREEN, 0, NULL);
     add_bind(cfg, true, 0, XKB_KEY_j, CRUOR_ACT_FOCUS_NEXT, 0, NULL);
     add_bind(cfg, true, 0, XKB_KEY_Tab, CRUOR_ACT_FOCUS_NEXT, 0, NULL);
     add_bind(cfg, true, 0, XKB_KEY_k, CRUOR_ACT_FOCUS_PREV, 0, NULL);

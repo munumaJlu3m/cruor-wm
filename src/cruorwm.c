@@ -237,6 +237,7 @@ static void arrange_workspace(struct cruor_server *server);
 static void arrange_output(struct cruor_output *output);
 static void focus_view(struct cruor_view *view);
 static void broadcast_ipc(struct cruor_server *server);
+static void send_ipc_line(int fd, const char *line);
 
 static struct wlr_surface *view_surface(struct cruor_view *v) {
     if (!v) return NULL;
@@ -390,6 +391,9 @@ static void reload_theme(struct cruor_server *server) {
         update_view_borders(v);
     }
     arrange_workspace(server);
+    for (int i = 0; i < MAX_IPC_CLIENTS; i++) {
+        if (server->ipc_clients[i] >= 0) send_ipc_line(server->ipc_clients[i], "RELOAD\n");
+    }
     broadcast_ipc(server);
 }
 

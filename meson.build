@@ -1,5 +1,5 @@
 project('cruor-wm', 'c',
-  version: '0.2.0',
+  version: '0.3.0',
   license: 'MIT',
   default_options: [
     'c_std=c99',
@@ -91,7 +91,7 @@ install_data([
 install_data('fastfetch/logo.txt',
   install_dir: join_paths(get_option('datadir'), 'cruor-wm', 'fastfetch'))
 
-install_data(['bin/cruor-theme', 'bin/cruor-wm-session'],
+install_data(['bin/cruor-theme', 'bin/cruor-wm-session', 'bin/cruor-browser'],
   install_dir: get_option('bindir'),
   install_mode: 'rwxr-xr-x')
 

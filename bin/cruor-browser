@@ -1,0 +1,14 @@
+#!/bin/sh
+# Launch user's configured or installed browser for Mod+b keybind
+
+if [ -n "${BROWSER:-}" ] && command -v "$BROWSER" >/dev/null 2>&1; then
+    exec "$BROWSER" "$@"
+fi
+
+for b in firefox ungoogled-chromium chromium epiphany; do
+    if command -v "$b" >/dev/null 2>&1; then
+        exec "$b" "$@"
+    fi
+done
+
+exec foot -e sh -c 'printf "\nNo browser installed yet.\nRun: doas cruor-pkg install firefox\n  or: doas cruor-pkg install ungoogled-chromium\n\nPress Enter to close..."; read -r _'

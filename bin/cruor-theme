@@ -135,6 +135,7 @@ EOF
     "packages",
     "wm",
     "terminal",
+    "disk",
     "memory"
   ]
 }

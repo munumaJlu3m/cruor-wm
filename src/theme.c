@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 static void copy_str(char *dst, size_t cap, const char *src) {
     if (!src || !cap) return;
@@ -33,6 +34,16 @@ void cruor_theme_defaults(struct cruor_theme *t) {
     t->gap = 8;
     t->border_width = 2;
     t->bar_height = 28;
+    t->bar_pos = 0;
+    t->bar_size = 0;
+    t->bar_show_cpu = true;
+}
+
+static int parse_bar_pos_val(const char *v) {
+    if (strcasecmp(v, "top") == 0) return 1;
+    if (strcasecmp(v, "left") == 0) return 2;
+    if (strcasecmp(v, "right") == 0) return 3;
+    return 0;
 }
 
 static bool parse_theme_file(struct cruor_theme *t, const char *path) {
@@ -59,6 +70,11 @@ static bool parse_theme_file(struct cruor_theme *t, const char *path) {
         else if (strcmp(k, "gap") == 0) t->gap = atoi(v);
         else if (strcmp(k, "border_width") == 0) t->border_width = atoi(v);
         else if (strcmp(k, "bar_height") == 0) t->bar_height = atoi(v);
+        else if (strcasecmp(k, "bar_position") == 0) t->bar_pos = parse_bar_pos_val(v);
+        else if (strcasecmp(k, "bar_size") == 0) t->bar_size = atoi(v);
+        else if (strcasecmp(k, "bar_show_cpu") == 0) {
+            t->bar_show_cpu = (strcasecmp(v, "true") == 0 || strcasecmp(v, "yes") == 0 || strcmp(v, "1") == 0);
+        }
     }
     fclose(f);
     if (t->gap < 0) t->gap = 0;
@@ -72,16 +88,33 @@ bool cruor_theme_load(struct cruor_theme *t) {
     const char *xdg_cfg = getenv("XDG_CONFIG_HOME");
     const char *home = getenv("HOME");
     char path[512];
+    bool loaded_theme = false;
+
     if (xdg_cfg && *xdg_cfg) {
         snprintf(path, sizeof(path), "%s/cruor-wm/theme.conf", xdg_cfg);
-        if (parse_theme_file(t, path)) return true;
+        loaded_theme = parse_theme_file(t, path);
     }
-    if (home && *home) {
+    if (!loaded_theme && home && *home) {
         snprintf(path, sizeof(path), "%s/.config/cruor-wm/theme.conf", home);
-        if (parse_theme_file(t, path)) return true;
+        loaded_theme = parse_theme_file(t, path);
     }
-    if (parse_theme_file(t, "/etc/cruor-wm/theme.conf")) return true;
-    return parse_theme_file(t, "/usr/share/cruor-wm/themes/crimson-noir.conf");
+    if (!loaded_theme) loaded_theme = parse_theme_file(t, "/etc/cruor-wm/theme.conf");
+    if (!loaded_theme) loaded_theme = parse_theme_file(t, "/usr/share/cruor-wm/themes/crimson-noir.conf");
+
+    // Overlay user cruorwm.conf bar_position / bar_size / bar_show_cpu options if set
+    bool loaded_bar = false;
+    if (xdg_cfg && *xdg_cfg) {
+        snprintf(path, sizeof(path), "%s/cruor-wm/cruorwm.conf", xdg_cfg);
+        loaded_bar = parse_theme_file(t, path);
+    }
+    if (!loaded_bar && home && *home) {
+        snprintf(path, sizeof(path), "%s/.config/cruor-wm/cruorwm.conf", home);
+        loaded_bar = parse_theme_file(t, path);
+    }
+    if (!loaded_bar) parse_theme_file(t, "/etc/cruor-wm/cruorwm.conf");
+    if (!loaded_bar) parse_theme_file(t, "/usr/share/cruor-wm/cruorwm.conf");
+
+    return loaded_theme;
 }
 
 struct cruor_rgba cruor_parse_hex(const char *hex, float alpha) {
