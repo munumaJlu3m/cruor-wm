@@ -11,6 +11,10 @@ CFG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 if [ ! -f "$CFG_HOME/cruor-wm/theme.conf" ]; then
     cruor-theme crimson-noir >/dev/null 2>&1 || true
 fi
+if [ ! -f "$CFG_HOME/cruor-wm/cruorwm.conf" ] && [ -f /usr/share/cruor-wm/cruorwm.conf ]; then
+    mkdir -p "$CFG_HOME/cruor-wm"
+    cp -f /usr/share/cruor-wm/cruorwm.conf "$CFG_HOME/cruor-wm/cruorwm.conf"
+fi
 
 if [ -x /etc/xdg/labwc/autostart ]; then
     :

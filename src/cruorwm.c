@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "theme.h"
+#include "config.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -216,6 +217,7 @@ struct cruor_server {
     struct wl_listener new_output;
 
     struct cruor_theme theme;
+    struct cruor_config config;
     struct cruor_rgba col_bg;
     struct cruor_rgba col_active;
     struct cruor_rgba col_inactive;
@@ -366,9 +368,15 @@ static void spawn_cmd(struct cruor_server *server, const char *cmd) {
 
 static void reload_theme(struct cruor_server *server) {
     cruor_theme_load(&server->theme);
+    cruor_config_load(&server->config);
     server->col_bg = cruor_parse_hex(server->theme.bg_hex, 1.0f);
     server->col_active = cruor_parse_hex(server->theme.border_active_hex, 1.0f);
     server->col_inactive = cruor_parse_hex(server->theme.border_inactive_hex, 1.0f);
+
+    struct cruor_keyboard *kb;
+    wl_list_for_each(kb, &server->keyboards, link) {
+        wlr_keyboard_set_repeat_info(kb->wlr_keyboard, server->config.repeat_rate, server->config.repeat_delay);
+    }
 
     struct cruor_output *out;
     wl_list_for_each(out, &server->outputs, link) {
@@ -686,77 +694,55 @@ static void close_focused_view(struct cruor_server *server) {
     }
 }
 
-static bool handle_keybinding(struct cruor_server *server, uint32_t mods, xkb_keysym_t sym) {
-    bool mod_main = (mods & (WLR_MODIFIER_ALT | WLR_MODIFIER_LOGO)) != 0;
-    if (!mod_main) return false;
-    bool shift = (mods & WLR_MODIFIER_SHIFT) != 0;
-
-    if (sym >= XKB_KEY_1 && sym <= XKB_KEY_6) {
-        int ws = (int)(sym - XKB_KEY_1);
-        if (shift) move_focused_to_ws(server, ws);
-        else switch_workspace(server, ws);
+static bool run_action(struct cruor_server *server, const struct cruor_keybind *b) {
+    switch (b->act) {
+    case CRUOR_ACT_EXEC:
+        spawn_cmd(server, b->cmd);
         return true;
-    }
-
-    switch (sym) {
-    case XKB_KEY_exclam: if (shift) { move_focused_to_ws(server, 0); return true; } break;
-    case XKB_KEY_at: if (shift) { move_focused_to_ws(server, 1); return true; } break;
-    case XKB_KEY_numbersign: if (shift) { move_focused_to_ws(server, 2); return true; } break;
-    case XKB_KEY_dollar: if (shift) { move_focused_to_ws(server, 3); return true; } break;
-    case XKB_KEY_percent: if (shift) { move_focused_to_ws(server, 4); return true; } break;
-    case XKB_KEY_asciicircum: if (shift) { move_focused_to_ws(server, 5); return true; } break;
-    case XKB_KEY_Return:
-        if (shift && server->focused_view && !server->focused_view->floating) {
-            wl_list_remove(&server->focused_view->link);
-            wl_list_insert(&server->views, &server->focused_view->link);
-            arrange_workspace(server);
-            return true;
-        }
-        spawn_cmd(server, "foot");
-        return true;
-    case XKB_KEY_d:
-    case XKB_KEY_D:
-        spawn_cmd(server, "fuzzel");
-        return true;
-    case XKB_KEY_t:
-    case XKB_KEY_T:
-        spawn_cmd(server, "cruor-theme menu");
-        return true;
-    case XKB_KEY_q:
-    case XKB_KEY_Q:
-    case XKB_KEY_F4:
+    case CRUOR_ACT_CLOSE:
         close_focused_view(server);
         return true;
-    case XKB_KEY_e:
-    case XKB_KEY_E:
-        if (shift) {
-            wl_display_terminate(server->wl_display);
-            return true;
-        }
-        break;
-    case XKB_KEY_space:
+    case CRUOR_ACT_RELOAD:
+        reload_theme(server);
+        return true;
+    case CRUOR_ACT_EXIT:
+        wl_display_terminate(server->wl_display);
+        return true;
+    case CRUOR_ACT_TOGGLE_FLOAT:
         toggle_view_floating(server->focused_view);
         return true;
-    case XKB_KEY_f:
-    case XKB_KEY_F:
+    case CRUOR_ACT_FULLSCREEN:
         if (server->focused_view) {
             server->focused_view->fullscreen = !server->focused_view->fullscreen;
             arrange_workspace(server);
             broadcast_ipc(server);
-            return true;
         }
-        break;
-    case XKB_KEY_j:
-    case XKB_KEY_Tab:
+        return true;
+    case CRUOR_ACT_FOCUS_NEXT:
         focus_next_on_ws(server, 1);
         return true;
-    case XKB_KEY_k:
+    case CRUOR_ACT_FOCUS_PREV:
         focus_next_on_ws(server, -1);
         return true;
+    case CRUOR_ACT_MASTER_PROMOTE:
+        if (server->focused_view && !server->focused_view->floating) {
+            wl_list_remove(&server->focused_view->link);
+            wl_list_insert(&server->views, &server->focused_view->link);
+            arrange_workspace(server);
+        }
+        return true;
+    case CRUOR_ACT_WS:
+        switch_workspace(server, b->ws_idx);
+        return true;
+    case CRUOR_ACT_MOVE_WS:
+        move_focused_to_ws(server, b->ws_idx);
+        return true;
+    case CRUOR_ACT_THEME_NEXT:
+        spawn_cmd(server, "cruor-theme next");
+        return true;
     default:
-        break;
+        return false;
     }
-    return false;
 }
 
 static void keyboard_handle_modifiers(struct wl_listener *listener, void *data) {
@@ -772,18 +758,27 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
     struct wlr_keyboard_key_event *ev = data;
 
     uint32_t keycode = ev->keycode + 8;
-    const xkb_keysym_t *syms;
-    int nsyms = xkb_state_key_get_syms(kb->wlr_keyboard->xkb_state, keycode, &syms);
+    struct xkb_state *xkb_st = kb->wlr_keyboard->xkb_state;
+    const xkb_keysym_t *syms = NULL;
+    int nsyms = xkb_state_key_get_syms(xkb_st, keycode, &syms);
+
+    const xkb_keysym_t *base_syms = NULL;
+    const xkb_keysym_t *l0_syms = NULL;
+    int nbase = 0;
+    int nl0 = 0;
+    struct xkb_keymap *km = xkb_state_get_keymap(xkb_st);
+    if (km) {
+        xkb_layout_index_t layout = xkb_state_key_get_layout(xkb_st, keycode);
+        nbase = xkb_keymap_key_get_syms_by_level(km, keycode, layout, 0, &base_syms);
+        nl0 = xkb_keymap_key_get_syms_by_level(km, keycode, 0, 0, &l0_syms);
+    }
 
     bool handled = false;
     uint32_t mods = wlr_keyboard_get_modifiers(kb->wlr_keyboard);
     if (ev->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
-        for (int i = 0; i < nsyms; i++) {
-            if (handle_keybinding(server, mods, syms[i])) {
-                handled = true;
-                break;
-            }
-        }
+        const struct cruor_keybind *b = cruor_config_match_bind(
+            &server->config, mods, syms, nsyms, base_syms, nbase, l0_syms, nl0);
+        if (b) handled = run_action(server, b);
     }
     if (!handled) {
         wlr_seat_set_keyboard(server->seat, kb->wlr_keyboard);
@@ -812,7 +807,7 @@ static void server_new_keyboard(struct cruor_server *server, struct wlr_input_de
     wlr_keyboard_set_keymap(wlr_kb, keymap);
     xkb_keymap_unref(keymap);
     xkb_context_unref(ctx);
-    wlr_keyboard_set_repeat_info(wlr_kb, 25, 450);
+    wlr_keyboard_set_repeat_info(wlr_kb, server->config.repeat_rate, server->config.repeat_delay);
 
     kb->modifiers.notify = keyboard_handle_modifiers;
     wl_signal_add(&wlr_kb->events.modifiers, &kb->modifiers);
@@ -930,6 +925,9 @@ static void process_cursor_motion(struct cruor_server *server, uint32_t time_mse
     if (!view && !layer) {
         wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
     }
+    if (server->config.focus_follows_mouse && view && !view->override_redirect && view != server->focused_view) {
+        focus_view(view);
+    }
     if (surface) {
         wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
         wlr_seat_pointer_notify_motion(server->seat, time_msec, sx, sy);
@@ -987,7 +985,7 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
         focus_view(view);
         struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
         uint32_t mods = kb ? wlr_keyboard_get_modifiers(kb) : 0;
-        if (mods & (WLR_MODIFIER_ALT | WLR_MODIFIER_LOGO)) {
+        if (mods & server->config.main_mod) {
             if (ev->button == 272) { // BTN_LEFT
                 begin_interactive(view, CURSOR_MOVE, 0);
                 return;
@@ -1638,6 +1636,7 @@ int main(int argc, char *argv[]) {
     struct cruor_server server = {0};
     server.ipc_fd = -1;
     cruor_theme_load(&server.theme);
+    cruor_config_load(&server.config);
     server.col_bg = cruor_parse_hex(server.theme.bg_hex, 1.0f);
     server.col_active = cruor_parse_hex(server.theme.border_active_hex, 1.0f);
     server.col_inactive = cruor_parse_hex(server.theme.border_inactive_hex, 1.0f);

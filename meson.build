@@ -1,5 +1,5 @@
 project('cruor-wm', 'c',
-  version: '0.1.0',
+  version: '0.2.0',
   license: 'MIT',
   default_options: [
     'c_std=c99',
@@ -68,7 +68,7 @@ if have_xwayland
 endif
 
 executable('cruorwm',
-  ['src/cruorwm.c', 'src/theme.c', xdg_shell_server_header, layer_shell_server_header],
+  ['src/cruorwm.c', 'src/theme.c', 'src/config.c', xdg_shell_server_header, layer_shell_server_header],
   dependencies: [wlroots, wayland_server, xkbcommon, pixman],
   c_args: wm_c_args,
   install: true,
@@ -97,3 +97,6 @@ install_data(['bin/cruor-theme', 'bin/cruor-wm-session'],
 
 install_data('data/cruorwm.desktop',
   install_dir: join_paths(get_option('datadir'), 'wayland-sessions'))
+
+install_data('data/cruorwm.conf',
+  install_dir: join_paths(get_option('datadir'), 'cruor-wm'))
