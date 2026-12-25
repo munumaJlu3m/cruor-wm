@@ -48,6 +48,13 @@ void cruor_config_defaults(struct cruor_config *cfg) {
     add_bind(cfg, true, 0, XKB_KEY_b, CRUOR_ACT_EXEC, 0, "cruor-browser");
     add_bind(cfg, true, 0, XKB_KEY_t, CRUOR_ACT_EXEC, 0, "cruor-theme menu");
     add_bind(cfg, true, 0, XKB_KEY_n, CRUOR_ACT_THEME_NEXT, 0, NULL);
+    add_bind(cfg, false, 0, XKB_KEY_Print, CRUOR_ACT_EXEC, 0, "sh -c 'grim -g \"$(slurp)\" - | wl-copy'");
+    add_bind(cfg, false, WLR_MODIFIER_SHIFT, XKB_KEY_Print, CRUOR_ACT_EXEC, 0, "sh -c 'grim - | wl-copy'");
+    add_bind(cfg, false, 0, XKB_KEY_XF86AudioRaiseVolume, CRUOR_ACT_EXEC, 0, "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+");
+    add_bind(cfg, false, 0, XKB_KEY_XF86AudioLowerVolume, CRUOR_ACT_EXEC, 0, "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-");
+    add_bind(cfg, false, 0, XKB_KEY_XF86AudioMute, CRUOR_ACT_EXEC, 0, "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle");
+    add_bind(cfg, false, 0, XKB_KEY_XF86MonBrightnessUp, CRUOR_ACT_EXEC, 0, "brightnessctl set +5%");
+    add_bind(cfg, false, 0, XKB_KEY_XF86MonBrightnessDown, CRUOR_ACT_EXEC, 0, "brightnessctl set 5%-");
     add_bind(cfg, true, 0, XKB_KEY_q, CRUOR_ACT_CLOSE, 0, NULL);
     add_bind(cfg, true, 0, XKB_KEY_F4, CRUOR_ACT_CLOSE, 0, NULL);
     add_bind(cfg, true, 0, XKB_KEY_space, CRUOR_ACT_TOGGLE_FLOAT, 0, NULL);
