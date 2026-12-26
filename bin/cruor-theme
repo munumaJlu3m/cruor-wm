@@ -8,6 +8,11 @@ FOOT_CFG="$CFG_HOME/foot"
 FUZZEL_CFG="$CFG_HOME/fuzzel"
 FASTFETCH_CFG="$CFG_HOME/fastfetch"
 LABWC_CFG="$CFG_HOME/labwc"
+MAKO_CFG="$CFG_HOME/mako"
+SWAYLOCK_CFG="$CFG_HOME/swaylock"
+BTOP_CFG="$CFG_HOME/btop/themes"
+GTK3_CFG="$CFG_HOME/gtk-3.0"
+GTK4_CFG="$CFG_HOME/gtk-4.0"
 
 list_themes() {
     for f in "$THEME_DIR"/*.conf; do
@@ -26,9 +31,10 @@ apply_theme() {
 
     bg=""; bar_bg=""; surface=""; border_active=""; border_inactive=""; accent=""; fg=""; fg_dim=""
     gap=8; border_width=2; bar_height=28
-    while IFS='=' read -r k v; do
-        k="$(printf '%s' "$k" | tr -d ' \t')"
-        v="$(printf '%s' "$v" | tr -d ' \t')"
+    while IFS='=' read -r k v || [ -n "$k" ]; do
+        k="$(printf '%s' "$k" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        case "$k" in ''|\#*) continue ;; esac
+        v="$(printf '%s' "$v" | sed 's/^[[:space:]]*//;s/[[:space:]]\{1,\}#.*$//;s/[[:space:]]*$//')"
         [ -z "$k" ] && continue
         case "$k" in
             bg) bg="$v" ;;
@@ -45,7 +51,8 @@ apply_theme() {
         esac
     done < "$src"
 
-    mkdir -p "$WM_CFG" "$FOOT_CFG" "$FUZZEL_CFG" "$FASTFETCH_CFG" "$LABWC_CFG"
+    mkdir -p "$WM_CFG" "$FOOT_CFG" "$FUZZEL_CFG" "$FASTFETCH_CFG" "$LABWC_CFG" \
+             "$MAKO_CFG" "$SWAYLOCK_CFG" "$BTOP_CFG" "$GTK3_CFG" "$GTK4_CFG"
     cp -f "$src" "$WM_CFG/theme.conf"
     printf '%s\n' "$name" > "$WM_CFG/current"
 
@@ -94,7 +101,65 @@ width=2
 radius=0
 EOF
 
-    # Map hex accent to closest clean ANSI color code for fastfetch title/keys
+    cat > "$MAKO_CFG/config" <<EOF
+font=DejaVu Sans Mono 9.5
+background-color=${bar_bg}ee
+text-color=${fg}
+border-color=${border_active}
+border-size=2
+border-radius=0
+default-timeout=4000
+margin=10
+padding=10
+EOF
+
+    cat > "$SWAYLOCK_CFG/config" <<EOF
+color=${bg#\#}
+inside-color=${bar_bg#\#}
+ring-color=${border_active#\#}
+key-hl-color=${accent#\#}
+bs-hl-color=${accent#\#}
+text-color=${fg#\#}
+line-color=00000000
+separator-color=${surface#\#}
+indicator-radius=80
+indicator-thickness=6
+show-failed-attempts
+EOF
+
+    cat > "$BTOP_CFG/cruor.theme" <<EOF
+theme[main_bg]="${bg}"
+theme[main_fg]="${fg}"
+theme[title]="${accent}"
+theme[hi_fg]="${accent}"
+theme[selected_bg]="${surface}"
+theme[selected_fg]="${fg}"
+theme[inactive_fg]="${fg_dim}"
+theme[proc_misc]="${border_active}"
+theme[cpu_box]="${border_inactive}"
+theme[mem_box]="${border_inactive}"
+theme[net_box]="${border_inactive}"
+theme[proc_box]="${border_inactive}"
+theme[div_line]="${border_inactive}"
+EOF
+
+    for gdir in "$GTK3_CFG" "$GTK4_CFG"; do
+        cat > "$gdir/settings.ini" <<EOF
+[Settings]
+gtk-application-prefer-dark-theme=1
+gtk-font-name=DejaVu Sans 10
+gtk-cursor-theme-size=24
+EOF
+    done
+
+    cat > "$WM_CFG/tty-palette.sh" <<EOF
+if [ "\${TERM:-}" = "linux" ]; then
+    printf '\033]P0%s\033]P1%s\033]P2%s\033]P3%s\033]P4%s\033]P5%s\033]P6%s\033]P7%s' \
+        "${bg#\#}" "${accent#\#}" "${border_active#\#}" "${accent#\#}" \
+        "${border_active#\#}" "${accent#\#}" "${fg#\#}" "${fg#\#}"
+fi
+EOF
+
     ff_ansi="31"
     case "$name" in
         forest-abyss) ff_ansi="32" ;;
@@ -155,19 +220,16 @@ menu.items.active.bg.color: $surface
 menu.items.active.text.color: $accent
 EOF
 
-    # Live reload running cruorwm / cruorbar / labwc if active
-    sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/cruorwm.sock"
-    if [ -S "$sock" ] && command -v python3 >/dev/null 2>&1; then
-        python3 - "$sock" <<'PY' 2>/dev/null || true
-import socket, sys
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.connect(sys.argv[1])
-s.sendall(b"reload\n")
-s.close()
-PY
+    sock="${CRUORWM_SOCK:-${XDG_RUNTIME_DIR:-/tmp/cruorwm-$(id -u)}/cruorwm.sock}"
+    if [ -S "$sock" ] && command -v cruorctl >/dev/null 2>&1; then
+        cruorctl reload >/dev/null 2>&1 || true
+    else
+        pkill -USR1 cruorbar 2>/dev/null || true
+        pkill -HUP cruorwm 2>/dev/null || true
     fi
-    pkill -USR1 cruorbar 2>/dev/null || true
-    pkill -HUP cruorwm 2>/dev/null || true
+    if pgrep -x mako >/dev/null 2>&1 && command -v makoctl >/dev/null 2>&1; then
+        makoctl reload >/dev/null 2>&1 || true
+    fi
     if pgrep -x labwc >/dev/null 2>&1; then
         labwc --reconfigure 2>/dev/null || true
     fi

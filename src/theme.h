@@ -21,8 +21,10 @@ struct cruor_theme {
     int border_width;
     int bar_height;
     int bar_pos; /* 0=bottom, 1=top, 2=left, 3=right */
-    int bar_size; /* custom bar thickness (0 = default) */
+    int bar_size;
     bool bar_show_cpu;
+    char bar_modules[128];
+    char bar_sep[16];
 };
 
 void cruor_theme_defaults(struct cruor_theme *t);

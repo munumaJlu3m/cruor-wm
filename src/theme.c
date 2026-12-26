@@ -37,6 +37,8 @@ void cruor_theme_defaults(struct cruor_theme *t) {
     t->bar_pos = 0;
     t->bar_size = 0;
     t->bar_show_cpu = true;
+    copy_str(t->bar_modules, sizeof(t->bar_modules), "gpu kb bat cpu ram clock");
+    copy_str(t->bar_sep, sizeof(t->bar_sep), "");
 }
 
 static int parse_bar_pos_val(const char *v) {
@@ -72,6 +74,8 @@ static bool parse_theme_file(struct cruor_theme *t, const char *path) {
         else if (strcmp(k, "bar_height") == 0) t->bar_height = atoi(v);
         else if (strcasecmp(k, "bar_position") == 0) t->bar_pos = parse_bar_pos_val(v);
         else if (strcasecmp(k, "bar_size") == 0) t->bar_size = atoi(v);
+        else if (strcasecmp(k, "bar_modules") == 0) copy_str(t->bar_modules, sizeof(t->bar_modules), v);
+        else if (strcasecmp(k, "bar_sep") == 0) copy_str(t->bar_sep, sizeof(t->bar_sep), v);
         else if (strcasecmp(k, "bar_show_cpu") == 0) {
             t->bar_show_cpu = (strcasecmp(v, "true") == 0 || strcasecmp(v, "yes") == 0 || strcmp(v, "1") == 0);
         }
@@ -101,7 +105,6 @@ bool cruor_theme_load(struct cruor_theme *t) {
     if (!loaded_theme) loaded_theme = parse_theme_file(t, "/etc/cruor-wm/theme.conf");
     if (!loaded_theme) loaded_theme = parse_theme_file(t, "/usr/share/cruor-wm/themes/crimson-noir.conf");
 
-    // Overlay user cruorwm.conf bar_position / bar_size / bar_show_cpu options if set
     bool loaded_bar = false;
     if (xdg_cfg && *xdg_cfg) {
         snprintf(path, sizeof(path), "%s/cruor-wm/cruorwm.conf", xdg_cfg);

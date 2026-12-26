@@ -16,15 +16,19 @@ if [ ! -f "$CFG_HOME/cruor-wm/cruorwm.conf" ] && [ -f /usr/share/cruor-wm/cruorw
     cp -f /usr/share/cruor-wm/cruorwm.conf "$CFG_HOME/cruor-wm/cruorwm.conf"
 fi
 
-if [ -x /etc/xdg/labwc/autostart ]; then
-    :
+if [ ! -d "${XDG_CACHE_HOME:-$HOME/.cache}/fontconfig" ] && command -v fc-cache >/dev/null 2>&1; then
+    (setsid fc-cache >/dev/null 2>&1 </dev/null &)
 fi
 
-# Start audio stack cleanly per Wayland session (0 MB overhead in TTY)
-if [ -f "$HOME/.config/labwc/autostart" ]; then
-    sh "$HOME/.config/labwc/autostart" &
-elif [ -f /etc/xdg/labwc/autostart ]; then
-    sh /etc/xdg/labwc/autostart &
+if command -v pipewire >/dev/null 2>&1; then
+    (setsid pipewire >/dev/null 2>&1 </dev/null &)
+fi
+if command -v pipewire-pulse >/dev/null 2>&1; then
+    (setsid pipewire-pulse >/dev/null 2>&1 </dev/null &)
+fi
+if command -v wireplumber >/dev/null 2>&1; then
+    (setsid sh -c 'sleep 0.4; exec wireplumber' >/dev/null 2>&1 </dev/null &)
 fi
 
-exec /usr/bin/cruorwm -s /usr/bin/cruorbar
+STARTUP='sh -c "if command -v dbus-update-activation-environment >/dev/null 2>&1; then dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE >/dev/null 2>&1 || true; fi; if command -v mako >/dev/null 2>&1; then (setsid mako >/dev/null 2>&1 </dev/null &); fi; exec /usr/bin/cruorbar"'
+exec /usr/bin/cruorwm -s "$STARTUP"

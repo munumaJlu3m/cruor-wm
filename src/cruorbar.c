@@ -16,24 +16,39 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/timerfd.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
 
 #define NUM_WS 6
-#define MAX_HITBOX 12
+#define MAX_HITBOX 20
+#define BTN_LEFT 272
 
 enum hitbox_action {
     ACT_NONE = 0,
     ACT_APPS,
     ACT_WS,
+    ACT_KB,
+    ACT_GPU,
+    ACT_VOL,
 };
 
 struct hitbox {
     int x0, y0, x1, y1;
     enum hitbox_action act;
     int param;
+};
+
+struct shm_slot {
+    struct wl_buffer *buf;
+    void *data;
+    size_t size;
+    int width;
+    int height;
+    bool busy;
 };
 
 struct bar_state {
@@ -48,6 +63,10 @@ struct bar_state {
     struct wl_surface *surface;
     struct zwlr_layer_surface_v1 *layer_surface;
 
+    struct shm_slot slots[2];
+    PangoFontDescription *font_main;
+    PangoFontDescription *font_small;
+
     int width, height;
     int applied_pos;
     int applied_size;
@@ -56,11 +75,30 @@ struct bar_state {
 
     int cur_ws;
     unsigned occ_mask;
+    unsigned urgent_mask;
+    char mode_tag[16];
+    char kb_tag[16];
+    char layout_tag[16];
     char title[160];
+
+    char osd_label[48];
+    int osd_pct;
+    int64_t osd_until_ms;
 
     unsigned long long prev_cpu_total;
     unsigned long long prev_cpu_idle;
     int cpu_pct;
+
+    bool bat_checked;
+    char bat_dir[64];
+    int bat_pct;
+    bool bat_charging;
+    bool has_bat;
+
+    bool gpu_ondemand;
+    bool gpu_active;
+    char vol_str[24];
+    char last_sig[512];
 
     struct cruor_theme theme;
     struct hitbox boxes[MAX_HITBOX];
@@ -68,7 +106,8 @@ struct bar_state {
     double px, py;
 
     int ipc_fd;
-    char ipc_buf[512];
+    int64_t last_ipc_try_ms;
+    char ipc_buf[1024];
     size_t ipc_len;
 };
 
@@ -77,6 +116,12 @@ static volatile sig_atomic_t g_reload = 0;
 static void on_sigusr1(int sig) {
     (void)sig;
     g_reload = 1;
+}
+
+static int64_t now_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
 }
 
 static int create_shm_file(size_t size) {
@@ -94,14 +139,80 @@ static int create_shm_file(size_t size) {
     return fd;
 }
 
-static void ipc_connect(struct bar_state *st) {
+static void free_slot(struct shm_slot *slot) {
+    if (slot->buf) {
+        wl_buffer_destroy(slot->buf);
+        slot->buf = NULL;
+    }
+    if (slot->data && slot->data != MAP_FAILED) {
+        munmap(slot->data, slot->size);
+    }
+    slot->data = NULL;
+    slot->size = 0;
+    slot->width = 0;
+    slot->height = 0;
+    slot->busy = false;
+}
+
+static void shm_buf_release(void *data, struct wl_buffer *buf) {
+    (void)buf;
+    struct shm_slot *slot = data;
+    slot->busy = false;
+}
+
+static const struct wl_buffer_listener buf_listener = {
+    .release = shm_buf_release,
+};
+
+static struct shm_slot *acquire_slot(struct bar_state *st, int w, int h) {
+    int stride = w * 4;
+    size_t size = (size_t)stride * (size_t)h;
+    struct shm_slot *slot = NULL;
+    for (int i = 0; i < 2; i++) {
+        if (!st->slots[i].busy) {
+            slot = &st->slots[i];
+            break;
+        }
+    }
+    if (!slot) return NULL;
+    if (slot->width != w || slot->height != h || !slot->buf || !slot->data) {
+        free_slot(slot);
+        int fd = create_shm_file(size);
+        if (fd < 0) return NULL;
+        void *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (data == MAP_FAILED) {
+            close(fd);
+            return NULL;
+        }
+        struct wl_shm_pool *pool = wl_shm_create_pool(st->shm, fd, (int32_t)size);
+        struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
+        wl_shm_pool_destroy(pool);
+        close(fd);
+        wl_buffer_add_listener(buf, &buf_listener, slot);
+        slot->buf = buf;
+        slot->data = data;
+        slot->size = size;
+        slot->width = w;
+        slot->height = h;
+    }
+    return slot;
+}
+
+static void ipc_connect(struct bar_state *st, bool force) {
     if (st->ipc_fd >= 0) return;
+    int64_t now = now_mono_ms();
+    if (!force && st->last_ipc_try_ms > 0 && (now - st->last_ipc_try_ms) < 2000) return;
+    st->last_ipc_try_ms = now;
+
     const char *sock = getenv("CRUORWM_SOCK");
     char fallback[256];
     if (!sock || !*sock) {
         const char *rt = getenv("XDG_RUNTIME_DIR");
-        if (!rt || !*rt) rt = "/tmp";
-        snprintf(fallback, sizeof(fallback), "%s/cruorwm.sock", rt);
+        if (rt && *rt) {
+            snprintf(fallback, sizeof(fallback), "%s/cruorwm.sock", rt);
+        } else {
+            snprintf(fallback, sizeof(fallback), "/tmp/cruorwm-%lu/cruorwm.sock", (unsigned long)getuid());
+        }
         sock = fallback;
     }
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -111,6 +222,7 @@ static void ipc_connect(struct bar_state *st) {
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%.107s", sock);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
         fcntl(fd, F_SETFL, O_NONBLOCK);
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
         st->ipc_fd = fd;
     } else {
         close(fd);
@@ -118,7 +230,7 @@ static void ipc_connect(struct bar_state *st) {
 }
 
 static void ipc_send(struct bar_state *st, const char *msg) {
-    if (st->ipc_fd < 0) ipc_connect(st);
+    if (st->ipc_fd < 0) ipc_connect(st, true);
     if (st->ipc_fd < 0) return;
     size_t len = strlen(msg);
     if (send(st->ipc_fd, msg, len, MSG_NOSIGNAL) < 0) {
@@ -136,9 +248,12 @@ static void spawn_bg(const char *cmd) {
     }
 }
 
-static void read_mem_str(char *out, size_t cap) {
+static void read_mem_str(char *out, size_t cap, bool compact) {
     FILE *f = fopen("/proc/meminfo", "r");
-    if (!f) { snprintf(out, cap, "?/?M"); return; }
+    if (!f) {
+        snprintf(out, cap, compact ? "?G" : "?/?M");
+        return;
+    }
     long total = 0, avail = 0;
     char line[128];
     while (fgets(line, sizeof(line), f)) {
@@ -149,13 +264,19 @@ static void read_mem_str(char *out, size_t cap) {
     long total_mb = total / 1024;
     long used_mb = (total - avail) / 1024;
     if (used_mb < 0) used_mb = 0;
-    snprintf(out, cap, "%ld/%ldM", used_mb, total_mb);
+    if (compact) {
+        double u = (double)used_mb / 1024.0;
+        double t = (double)total_mb / 1024.0;
+        snprintf(out, cap, "%.1f/%.0fG", u, t);
+    } else {
+        snprintf(out, cap, "%ld/%ldM", used_mb, total_mb);
+    }
 }
 
 static void update_cpu_pct(struct bar_state *st) {
     FILE *f = fopen("/proc/stat", "r");
     if (!f) return;
-    unsigned long long u=0, n=0, s=0, id=0, io=0, irq=0, sirq=0, steal=0;
+    unsigned long long u = 0, n = 0, s = 0, id = 0, io = 0, irq = 0, sirq = 0, steal = 0;
     int got = fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu",
                      &u, &n, &s, &id, &io, &irq, &sirq, &steal);
     fclose(f);
@@ -174,24 +295,52 @@ static void update_cpu_pct(struct bar_state *st) {
     st->prev_cpu_idle = idle_all;
 }
 
-static bool read_battery_str(char *out, size_t cap) {
-    static const char *bats[2] = {
-        "/sys/class/power_supply/BAT0/capacity",
-        "/sys/class/power_supply/BAT1/capacity",
-    };
-    for (int i = 0; i < 2; i++) {
-        FILE *f = fopen(bats[i], "r");
-        if (f) {
-            int pct = -1;
-            if (fscanf(f, "%d", &pct) == 1 && pct >= 0 && pct <= 100) {
-                fclose(f);
-                snprintf(out, cap, "BAT %d%%", pct);
-                return true;
+static void update_battery(struct bar_state *st) {
+    if (!st->bat_checked) {
+        static const char *bats[3] = {
+            "/sys/class/power_supply/BAT0",
+            "/sys/class/power_supply/BAT1",
+            "/sys/class/power_supply/BAT2",
+        };
+        st->bat_checked = true;
+        st->has_bat = false;
+        for (int i = 0; i < 3; i++) {
+            char cap_path[96];
+            snprintf(cap_path, sizeof(cap_path), "%s/capacity", bats[i]);
+            if (access(cap_path, R_OK) == 0) {
+                snprintf(st->bat_dir, sizeof(st->bat_dir), "%s", bats[i]);
+                st->has_bat = true;
+                break;
             }
-            fclose(f);
         }
     }
-    return false;
+    if (!st->has_bat) return;
+    char p[96];
+    snprintf(p, sizeof(p), "%s/capacity", st->bat_dir);
+    FILE *f = fopen(p, "r");
+    if (f) {
+        int pct = -1;
+        if (fscanf(f, "%d", &pct) == 1 && pct >= 0 && pct <= 100) st->bat_pct = pct;
+        fclose(f);
+    }
+    st->bat_charging = false;
+    snprintf(p, sizeof(p), "%s/status", st->bat_dir);
+    f = fopen(p, "r");
+    if (f) {
+        char sbuf[32] = {0};
+        if (fgets(sbuf, sizeof(sbuf), f)) {
+            if (strncmp(sbuf, "Charging", 8) == 0 || strncmp(sbuf, "Full", 4) == 0) {
+                st->bat_charging = true;
+            }
+        }
+        fclose(f);
+    }
+}
+
+static void update_gpu_status(struct bar_state *st) {
+    struct stat sb;
+    st->gpu_ondemand = (stat("/etc/modprobe.d/nvidia-blacklist.conf", &sb) == 0);
+    st->gpu_active = (stat("/sys/module/nvidia", &sb) == 0);
 }
 
 static void set_hex_src(cairo_t *cr, const char *hex, double alpha) {
@@ -219,15 +368,6 @@ static void draw_text_centered(cairo_t *cr, PangoLayout *layout, const char *txt
     cairo_move_to(cr, x + (w - tw) * 0.5, y + (h - th) * 0.5);
     pango_cairo_show_layout(cr, layout);
 }
-
-static void shm_buf_release(void *data, struct wl_buffer *buf) {
-    (void)data;
-    wl_buffer_destroy(buf);
-}
-
-static const struct wl_buffer_listener buf_listener = {
-    .release = shm_buf_release,
-};
 
 static int desired_bar_thickness(const struct cruor_theme *t) {
     if (t->bar_size > 0) return t->bar_size;
@@ -269,40 +409,32 @@ static void apply_layer_layout(struct bar_state *st) {
     st->applied_pos = pos;
     st->applied_size = thick;
     st->configured = false;
+    st->last_sig[0] = '\0';
 }
 
-static void render_horizontal(struct bar_state *st, cairo_t *cr, PangoLayout *layout) {
-    // 1px border on inner edge (top if bar at bottom, bottom if bar at top)
+static void render_horizontal(struct bar_state *st, cairo_t *cr, PangoLayout *layout,
+                              const char *clock_s, const char *ram_s) {
     set_hex_src(cr, st->theme.border_inactive_hex, 1.0);
     cairo_rectangle(cr, 0, st->theme.bar_pos == 1 ? st->height - 1 : 0, st->width, 1);
     cairo_fill(cr);
 
-    double x = 8.0;
+    double x = 10.0;
     int tw = 0;
 
-    // Apps pill
-    pango_layout_set_text(layout, "APPS", -1);
-    pango_layout_get_pixel_size(layout, &tw, NULL);
-    int app_w = tw + 16;
-    set_hex_src(cr, st->theme.surface_hex, 1.0);
-    cairo_rectangle(cr, x, 4, app_w, st->height - 8);
-    cairo_fill(cr);
-    set_hex_src(cr, st->theme.border_active_hex, 1.0);
-    cairo_rectangle(cr, x, 4, app_w, 1);
-    cairo_fill(cr);
-    draw_text_box(cr, layout, "APPS", x + 8, 0, st->height, st->theme.accent_hex, NULL);
+    /* Plain APPS trigger matching the bar without box or top highlight */
+    draw_text_box(cr, layout, "APPS", x, 0, st->height, st->theme.fg_dim_hex, &tw);
     if (st->n_boxes < MAX_HITBOX) {
-        st->boxes[st->n_boxes++] = (struct hitbox){(int)x, 0, (int)(x + app_w), st->height, ACT_APPS, 0};
+        st->boxes[st->n_boxes++] = (struct hitbox){(int)(x - 4), 0, (int)(x + tw + 4), st->height, ACT_APPS, 0};
     }
-    x += app_w + 10;
+    x += tw + 14;
 
-    // Workspaces 1..6
     for (int i = 0; i < NUM_WS; i++) {
         char wlabel[8];
         snprintf(wlabel, sizeof(wlabel), "%d", i + 1);
         int bw = 24;
         bool active = (st->cur_ws == i + 1);
         bool occ = ((st->occ_mask & (1u << i)) != 0);
+        bool urg = ((st->urgent_mask & (1u << i)) != 0);
 
         if (active) {
             set_hex_src(cr, st->theme.surface_hex, 1.0);
@@ -311,75 +443,150 @@ static void render_horizontal(struct bar_state *st, cairo_t *cr, PangoLayout *la
             set_hex_src(cr, st->theme.accent_hex, 1.0);
             cairo_rectangle(cr, x, st->height - 3, bw, 2);
             cairo_fill(cr);
+        } else if (urg) {
+            set_hex_src(cr, st->theme.accent_hex, 1.0);
+            cairo_rectangle(cr, x, st->height - 3, bw, 2);
+            cairo_fill(cr);
         } else if (occ) {
             set_hex_src(cr, st->theme.border_inactive_hex, 1.0);
             cairo_rectangle(cr, x, st->height - 2, bw, 1);
             cairo_fill(cr);
         }
-        draw_text_centered(cr, layout, wlabel, x, 0, bw, st->height,
-                           active ? st->theme.fg_hex : (occ ? st->theme.accent_hex : st->theme.fg_dim_hex));
+        const char *fg = active ? st->theme.fg_hex : ((occ || urg) ? st->theme.accent_hex : st->theme.fg_dim_hex);
+        draw_text_centered(cr, layout, wlabel, x, 0, bw, st->height, fg);
         if (st->n_boxes < MAX_HITBOX) {
             st->boxes[st->n_boxes++] = (struct hitbox){(int)x, 0, (int)(x + bw), st->height, ACT_WS, i + 1};
         }
         x += bw + 4;
     }
 
-    // Right status segments: clock, RAM (used/total), optional BAT (laptops), optional CPU%
-    time_t now = time(NULL);
-    struct tm tm_now;
-    localtime_r(&now, &tm_now);
-    char clock_s[32];
-    strftime(clock_s, sizeof(clock_s), "%H:%M", &tm_now);
-    char ram_s[48];
-    read_mem_str(ram_s, sizeof(ram_s));
-    char bat_s[32];
-    bool has_bat = read_battery_str(bat_s, sizeof(bat_s));
-    char cpu_s[24];
-    snprintf(cpu_s, sizeof(cpu_s), "CPU %d%%", st->cpu_pct);
+    if (strcmp(st->mode_tag, "RESIZE") == 0) {
+        x += 6;
+        draw_text_box(cr, layout, "[RESIZE]", x, 0, st->height, st->theme.accent_hex, &tw);
+        x += tw + 8;
+    } else if (st->layout_tag[0] && strcmp(st->layout_tag, "tile") != 0) {
+        char lt[24];
+        snprintf(lt, sizeof(lt), "[%s]", st->layout_tag);
+        x += 6;
+        draw_text_box(cr, layout, lt, x, 0, st->height, st->theme.fg_dim_hex, &tw);
+        x += tw + 6;
+    }
 
     int rw = 0;
     double rx = st->width - 10;
-
-    pango_layout_set_text(layout, clock_s, -1);
-    pango_layout_get_pixel_size(layout, &rw, NULL);
-    rx -= rw;
-    draw_text_box(cr, layout, clock_s, rx, 0, st->height, st->theme.fg_hex, NULL);
-
-    rx -= 14;
-    pango_layout_set_text(layout, ram_s, -1);
-    pango_layout_get_pixel_size(layout, &rw, NULL);
-    rx -= rw;
-    draw_text_box(cr, layout, ram_s, rx, 0, st->height, st->theme.fg_dim_hex, NULL);
-
-    if (st->theme.bar_show_cpu) {
-        rx -= 14;
-        pango_layout_set_text(layout, cpu_s, -1);
-        pango_layout_get_pixel_size(layout, &rw, NULL);
-        rx -= rw;
-        draw_text_box(cr, layout, cpu_s, rx, 0, st->height, st->theme.fg_dim_hex, NULL);
+    int sep_w = 0;
+    const char *sep = st->theme.bar_sep;
+    if (sep[0]) {
+        pango_layout_set_text(layout, sep, -1);
+        pango_layout_get_pixel_size(layout, &sep_w, NULL);
     }
 
-    if (has_bat) {
-        rx -= 14;
-        pango_layout_set_text(layout, bat_s, -1);
-        pango_layout_get_pixel_size(layout, &rw, NULL);
-        rx -= rw;
-        draw_text_box(cr, layout, bat_s, rx, 0, st->height, st->theme.accent_hex, NULL);
+    char mods_copy[128];
+    snprintf(mods_copy, sizeof(mods_copy), "%s", st->theme.bar_modules);
+    char *tokens[16];
+    int nt = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(mods_copy, " \t,", &save); tok && nt < 16; tok = strtok_r(NULL, " \t,", &save)) {
+        tokens[nt++] = tok;
     }
 
-    // Active window title cleanly truncated
-    x += 8;
-    if (st->title[0] && x + 40 < rx - 12) {
+    bool first_drawn = true;
+    for (int i = nt - 1; i >= 0; i--) {
+        const char *m = tokens[i];
+        char text[48] = {0};
+        const char *color = st->theme.fg_dim_hex;
+        enum hitbox_action act = ACT_NONE;
+
+        if (strcmp(m, "clock") == 0) {
+            snprintf(text, sizeof(text), "%s", clock_s);
+            color = st->theme.fg_hex;
+        } else if (strcmp(m, "ram") == 0) {
+            snprintf(text, sizeof(text), "%s", ram_s);
+        } else if (strcmp(m, "cpu") == 0) {
+            if (!st->theme.bar_show_cpu) continue;
+            snprintf(text, sizeof(text), "CPU %d%%", st->cpu_pct);
+        } else if (strcmp(m, "bat") == 0) {
+            if (!st->has_bat) continue;
+            snprintf(text, sizeof(text), "BAT %s%d%%", st->bat_charging ? "+" : "", st->bat_pct);
+            color = (st->bat_pct <= 15 && !st->bat_charging) ? "#e05555" : st->theme.accent_hex;
+        } else if (strcmp(m, "gpu") == 0) {
+            if (!st->gpu_ondemand) continue;
+            snprintf(text, sizeof(text), "GPU:%s", st->gpu_active ? "ON" : "OFF");
+            color = st->gpu_active ? st->theme.accent_hex : st->theme.fg_dim_hex;
+            act = ACT_GPU;
+        } else if (strcmp(m, "kb") == 0) {
+            if (!st->kb_tag[0]) continue;
+            snprintf(text, sizeof(text), "%s", st->kb_tag);
+            act = ACT_KB;
+        } else if (strcmp(m, "vol") == 0) {
+            if (!st->vol_str[0]) continue;
+            snprintf(text, sizeof(text), "%s", st->vol_str);
+            act = ACT_VOL;
+        } else {
+            continue;
+        }
+
+        if (!first_drawn) {
+            rx -= 12;
+            if (sep[0]) {
+                rx -= sep_w;
+                draw_text_box(cr, layout, sep, rx, 0, st->height, st->theme.border_inactive_hex, NULL);
+                rx -= 12;
+            }
+        }
+        first_drawn = false;
+
+        pango_layout_set_text(layout, text, -1);
+        pango_layout_get_pixel_size(layout, &rw, NULL);
+        rx -= rw;
+        draw_text_box(cr, layout, text, rx, 0, st->height, color, NULL);
+        if (act != ACT_NONE && st->n_boxes < MAX_HITBOX) {
+            st->boxes[st->n_boxes++] = (struct hitbox){(int)rx - 2, 0, (int)(rx + rw + 2), st->height, act, 0};
+        }
+    }
+
+    int64_t now_ms = now_mono_ms();
+    if (st->osd_until_ms > now_ms && st->osd_label[0]) {
+        double ow = 200.0;
+        double ox = (st->width - ow) * 0.5;
+        if (ox > x + 16 && ox + ow < rx - 16) {
+            set_hex_src(cr, st->theme.surface_hex, 1.0);
+            cairo_rectangle(cr, ox, 4, ow, st->height - 8);
+            cairo_fill(cr);
+            int pct = st->osd_pct < 0 ? 0 : (st->osd_pct > 100 ? 100 : st->osd_pct);
+            set_hex_src(cr, st->theme.accent_hex, 1.0);
+            cairo_rectangle(cr, ox, st->height - 4, ow * ((double)pct / 100.0), 2);
+            cairo_fill(cr);
+            char obuf[64];
+            snprintf(obuf, sizeof(obuf), "%s %d%%", st->osd_label, pct);
+            draw_text_centered(cr, layout, obuf, ox, 0, ow, st->height, st->theme.fg_hex);
+            return;
+        }
+    }
+
+    x += 10;
+    double avail_w = rx - 14 - x;
+    if (st->title[0] && avail_w > 32) {
+        int title_w = 0;
         cairo_save(cr);
-        cairo_rectangle(cr, x, 0, rx - 12 - x, st->height);
+        cairo_rectangle(cr, x, 0, avail_w, st->height);
         cairo_clip(cr);
-        draw_text_box(cr, layout, st->title, x, 0, st->height, st->theme.fg_hex, NULL);
+        draw_text_box(cr, layout, st->title, x, 0, st->height, st->theme.fg_hex, &title_w);
         cairo_restore(cr);
+
+        /* Active window bottom underline matching active workspace indicator */
+        double line_w = (double)title_w;
+        if (line_w > avail_w) line_w = avail_w;
+        if (line_w > 8) {
+            set_hex_src(cr, st->theme.accent_hex, 1.0);
+            cairo_rectangle(cr, x, st->height - 3, line_w, 2);
+            cairo_fill(cr);
+        }
     }
 }
 
-static void render_vertical(struct bar_state *st, cairo_t *cr, PangoLayout *layout) {
-    // 1px border on inner edge
+static void render_vertical(struct bar_state *st, cairo_t *cr, PangoLayout *layout,
+                            const char *clock_s, const char *ram_compact) {
     set_hex_src(cr, st->theme.border_inactive_hex, 1.0);
     cairo_rectangle(cr, st->theme.bar_pos == 2 ? st->width - 1 : 0, 0, 1, st->height);
     cairo_fill(cr);
@@ -390,26 +597,20 @@ static void render_vertical(struct bar_state *st, cairo_t *cr, PangoLayout *layo
     double bw = st->width - margin * 2;
     if (bw < 24) bw = 24;
 
-    // Apps button at top
-    set_hex_src(cr, st->theme.surface_hex, 1.0);
-    cairo_rectangle(cr, margin, y, bw, bh);
-    cairo_fill(cr);
-    set_hex_src(cr, st->theme.border_active_hex, 1.0);
-    cairo_rectangle(cr, margin, y, bw, 1);
-    cairo_fill(cr);
-    draw_text_centered(cr, layout, "APPS", margin, y, bw, bh, st->theme.accent_hex);
+    /* Plain APPS label without highlight box or border */
+    draw_text_centered(cr, layout, "APPS", margin, y, bw, bh, st->theme.fg_dim_hex);
     if (st->n_boxes < MAX_HITBOX) {
         st->boxes[st->n_boxes++] = (struct hitbox){margin, (int)y, (int)(margin + bw), (int)(y + bh), ACT_APPS, 0};
     }
-    y += bh + 12;
+    y += bh + 10;
 
-    // Workspaces 1..6 stacked vertically
     for (int i = 0; i < NUM_WS; i++) {
         char wlabel[8];
         snprintf(wlabel, sizeof(wlabel), "%d", i + 1);
         int wh = 26;
         bool active = (st->cur_ws == i + 1);
         bool occ = ((st->occ_mask & (1u << i)) != 0);
+        bool urg = ((st->urgent_mask & (1u << i)) != 0);
 
         if (active) {
             set_hex_src(cr, st->theme.surface_hex, 1.0);
@@ -418,40 +619,29 @@ static void render_vertical(struct bar_state *st, cairo_t *cr, PangoLayout *layo
             set_hex_src(cr, st->theme.accent_hex, 1.0);
             cairo_rectangle(cr, margin, y, 2, wh);
             cairo_fill(cr);
+        } else if (urg) {
+            set_hex_src(cr, st->theme.accent_hex, 1.0);
+            cairo_rectangle(cr, margin, y + 4, 2, wh - 8);
+            cairo_fill(cr);
         } else if (occ) {
             set_hex_src(cr, st->theme.border_inactive_hex, 1.0);
             cairo_rectangle(cr, margin, y + 6, 1, wh - 12);
             cairo_fill(cr);
         }
         draw_text_centered(cr, layout, wlabel, margin, y, bw, wh,
-                           active ? st->theme.fg_hex : (occ ? st->theme.accent_hex : st->theme.fg_dim_hex));
+                           active ? st->theme.fg_hex : ((occ || urg) ? st->theme.accent_hex : st->theme.fg_dim_hex));
         if (st->n_boxes < MAX_HITBOX) {
             st->boxes[st->n_boxes++] = (struct hitbox){margin, (int)y, (int)(margin + bw), (int)(y + wh), ACT_WS, i + 1};
         }
         y += wh + 4;
     }
 
-    // Bottom metrics stacked neatly
-    time_t now = time(NULL);
-    struct tm tm_now;
-    localtime_r(&now, &tm_now);
-    char clock_s[32];
-    strftime(clock_s, sizeof(clock_s), "%H:%M", &tm_now);
-    char ram_s[48];
-    read_mem_str(ram_s, sizeof(ram_s));
-    char cpu_s[24];
-    snprintf(cpu_s, sizeof(cpu_s), "%d%%", st->cpu_pct);
-    char bat_s[32];
-    bool has_bat = read_battery_str(bat_s, sizeof(bat_s));
-
     double by = st->height - 24;
     draw_text_centered(cr, layout, clock_s, 0, by, st->width, 18, st->theme.fg_hex);
     by -= 22;
 
-    // Compact RAM in vertical sidebar: split on '/' if wide enough else trim M
-    PangoFontDescription *small_desc = pango_font_description_from_string("DejaVu Sans Mono 8");
-    pango_layout_set_font_description(layout, small_desc);
-    draw_text_centered(cr, layout, ram_s, 2, by, st->width - 4, 16, st->theme.fg_dim_hex);
+    if (st->font_small) pango_layout_set_font_description(layout, st->font_small);
+    draw_text_centered(cr, layout, ram_compact, 2, by, st->width - 4, 16, st->theme.fg_dim_hex);
     by -= 18;
     if (st->theme.bar_show_cpu) {
         char clabel[24];
@@ -459,60 +649,86 @@ static void render_vertical(struct bar_state *st, cairo_t *cr, PangoLayout *layo
         draw_text_centered(cr, layout, clabel, 2, by, st->width - 4, 16, st->theme.fg_dim_hex);
         by -= 18;
     }
-    if (has_bat) {
-        draw_text_centered(cr, layout, bat_s, 2, by, st->width - 4, 16, st->theme.accent_hex);
+    if (st->has_bat) {
+        char bbuf[24];
+        snprintf(bbuf, sizeof(bbuf), "%s%d%%", st->bat_charging ? "+" : "", st->bat_pct);
+        draw_text_centered(cr, layout, bbuf, 2, by, st->width - 4, 16,
+                           (st->bat_pct <= 15 && !st->bat_charging) ? "#e05555" : st->theme.accent_hex);
+        by -= 18;
     }
-    pango_font_description_free(small_desc);
+    if (st->gpu_ondemand) {
+        draw_text_centered(cr, layout, st->gpu_active ? "GPU:ON" : "GPU:OFF", 2, by, st->width - 4, 16,
+                           st->gpu_active ? st->theme.accent_hex : st->theme.fg_dim_hex);
+        if (st->n_boxes < MAX_HITBOX) {
+            st->boxes[st->n_boxes++] = (struct hitbox){2, (int)by, st->width - 2, (int)(by + 16), ACT_GPU, 0};
+        }
+        by -= 18;
+    }
+    if (st->kb_tag[0]) {
+        draw_text_centered(cr, layout, st->kb_tag, 2, by, st->width - 4, 16, st->theme.fg_dim_hex);
+        if (st->n_boxes < MAX_HITBOX) {
+            st->boxes[st->n_boxes++] = (struct hitbox){2, (int)by, st->width - 2, (int)(by + 16), ACT_KB, 0};
+        }
+    }
+    if (st->font_main) pango_layout_set_font_description(layout, st->font_main);
 }
 
-static void render_bar(struct bar_state *st) {
+static void render_bar(struct bar_state *st, bool force) {
     if (!st->configured || st->width <= 0 || st->height <= 0) return;
 
-    update_cpu_pct(st);
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    char clock_s[32];
+    strftime(clock_s, sizeof(clock_s), "%H:%M", &tm_now);
 
-    int stride = st->width * 4;
-    size_t size = (size_t)stride * (size_t)st->height;
-    int fd = create_shm_file(size);
-    if (fd < 0) return;
+    char ram_s[48];
+    read_mem_str(ram_s, sizeof(ram_s), st->theme.bar_pos >= 2);
 
-    void *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (data == MAP_FAILED) {
-        close(fd);
+    bool osd_active = (st->osd_until_ms > now_mono_ms() && st->osd_label[0]);
+    char sig[512];
+    snprintf(sig, sizeof(sig), "%dx%d|%s|%d|%u|%u|%s|%s|%s|%s|%d|%d|%d|%d|%s|%s|%d|%s",
+             st->width, st->height, st->theme.name, st->cur_ws, st->occ_mask, st->urgent_mask,
+             st->mode_tag, st->kb_tag, st->layout_tag, st->title,
+             st->cpu_pct, st->bat_pct, (int)st->bat_charging, (int)st->gpu_active,
+             clock_s, ram_s, osd_active ? st->osd_pct : -1, osd_active ? st->osd_label : "");
+    if (!force && strcmp(sig, st->last_sig) == 0) {
+        st->need_redraw = false;
         return;
     }
 
-    cairo_surface_t *cs = cairo_image_surface_create_for_data(data, CAIRO_FORMAT_ARGB32, st->width, st->height, stride);
-    cairo_t *cr = cairo_create(cs);
-    PangoLayout *layout = pango_cairo_create_layout(cr);
-    PangoFontDescription *desc = pango_font_description_from_string("DejaVu Sans Mono 9.5");
-    pango_layout_set_font_description(layout, desc);
+    struct shm_slot *slot = acquire_slot(st, st->width, st->height);
+    if (!slot) return;
 
+    int stride = st->width * 4;
+    cairo_surface_t *cs = cairo_image_surface_create_for_data(
+        slot->data, CAIRO_FORMAT_ARGB32, st->width, st->height, stride);
+    cairo_t *cr = cairo_create(cs);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     set_hex_src(cr, st->theme.bar_bg_hex, 0.96);
     cairo_rectangle(cr, 0, 0, st->width, st->height);
     cairo_fill(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+
+    PangoLayout *layout = pango_cairo_create_layout(cr);
+    if (st->font_main) pango_layout_set_font_description(layout, st->font_main);
 
     st->n_boxes = 0;
     if (st->theme.bar_pos >= 2) {
-        render_vertical(st, cr, layout);
+        render_vertical(st, cr, layout, clock_s, ram_s);
     } else {
-        render_horizontal(st, cr, layout);
+        render_horizontal(st, cr, layout, clock_s, ram_s);
     }
 
-    pango_font_description_free(desc);
     g_object_unref(layout);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
-    munmap(data, size);
 
-    struct wl_shm_pool *pool = wl_shm_create_pool(st->shm, fd, (int32_t)size);
-    struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, st->width, st->height, stride, WL_SHM_FORMAT_ARGB8888);
-    wl_shm_pool_destroy(pool);
-    close(fd);
-
-    wl_buffer_add_listener(buf, &buf_listener, NULL);
-    wl_surface_attach(st->surface, buf, 0, 0);
+    slot->busy = true;
+    wl_surface_attach(st->surface, slot->buf, 0, 0);
     wl_surface_damage_buffer(st->surface, 0, 0, st->width, st->height);
     wl_surface_commit(st->surface);
+    snprintf(st->last_sig, sizeof(st->last_sig), "%s", sig);
     st->need_redraw = false;
 }
 
@@ -524,6 +740,7 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *ls,
     if (h > 0) st->height = (int)h;
     st->configured = true;
     st->need_redraw = true;
+    st->last_sig[0] = '\0';
 }
 
 static void layer_closed(void *data, struct zwlr_layer_surface_v1 *ls) {
@@ -554,9 +771,9 @@ static void pointer_motion(void *data, struct wl_pointer *p, uint32_t t, wl_fixe
 }
 static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial,
                            uint32_t t, uint32_t btn, uint32_t state) {
-    (void)p; (void)serial; (void)t; (void)btn;
+    (void)p; (void)serial; (void)t;
     struct bar_state *st = data;
-    if (state != WL_POINTER_BUTTON_STATE_PRESSED) return;
+    if (state != WL_POINTER_BUTTON_STATE_PRESSED || btn != BTN_LEFT) return;
     int ix = (int)st->px;
     int iy = (int)st->py;
     for (int i = 0; i < st->n_boxes; i++) {
@@ -568,13 +785,43 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial,
                 char msg[32];
                 snprintf(msg, sizeof(msg), "ws %d\n", b->param);
                 ipc_send(st, msg);
+            } else if (b->act == ACT_KB) {
+                ipc_send(st, "kb_next\n");
+            } else if (b->act == ACT_GPU) {
+                spawn_bg(st->gpu_active ? "gpu-off" : "gpu-on");
+            } else if (b->act == ACT_VOL) {
+                spawn_bg("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle");
             }
             break;
         }
     }
 }
 static void pointer_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) {
-    (void)d; (void)p; (void)t; (void)a; (void)v;
+    (void)p; (void)t;
+    if (a != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+    struct bar_state *st = d;
+    double dv = wl_fixed_to_double(v);
+    if (dv == 0.0) return;
+
+    int ix = (int)st->px;
+    int iy = (int)st->py;
+    for (int i = 0; i < st->n_boxes; i++) {
+        const struct hitbox *b = &st->boxes[i];
+        if (ix >= b->x0 && ix <= b->x1 && iy >= b->y0 && iy <= b->y1) {
+            if (b->act == ACT_WS) {
+                int target = st->cur_ws + (dv > 0 ? 1 : -1);
+                if (target < 1) target = NUM_WS;
+                if (target > NUM_WS) target = 1;
+                char msg[32];
+                snprintf(msg, sizeof(msg), "ws %d\n", target);
+                ipc_send(st, msg);
+                return;
+            } else if (b->act == ACT_VOL) {
+                spawn_bg(dv < 0 ? "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+" : "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-");
+                return;
+            }
+        }
+    }
 }
 static void pointer_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
 static void pointer_axis_src(void *d, struct wl_pointer *p, uint32_t s) { (void)d; (void)p; (void)s; }
@@ -628,7 +875,7 @@ static const struct wl_registry_listener reg_listener = {
 };
 
 static void process_ipc(struct bar_state *st) {
-    char tmp[256];
+    char tmp[512];
     ssize_t n = read(st->ipc_fd, tmp, sizeof(tmp));
     if (n <= 0) {
         if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
@@ -649,18 +896,35 @@ static void process_ipc(struct bar_state *st) {
         if (strcmp(start, "RELOAD") == 0) {
             cruor_theme_load(&st->theme);
             apply_layer_layout(st);
+            st->last_sig[0] = '\0';
             st->need_redraw = true;
-        } else {
+        } else if (strncmp(start, "OSD ", 4) == 0) {
+            char label[48] = {0};
+            int pct = 0;
+            if (sscanf(start + 4, "%47s %d", label, &pct) == 2) {
+                snprintf(st->osd_label, sizeof(st->osd_label), "%s", label);
+                st->osd_pct = pct;
+                st->osd_until_ms = now_mono_ms() + 1200;
+                st->need_redraw = true;
+            }
+        } else if (strncmp(start, "STATE ", 6) == 0) {
             int ws = 1;
-            unsigned occ = 0;
-            char mode[16] = {0}, theme[64] = {0}, title[160] = {0};
-            if (sscanf(start, "STATE %d %u %15s %63s %159[^\n]", &ws, &occ, mode, theme, title) >= 4) {
+            unsigned occ = 0, urg = 0;
+            char mode[16] = {0}, theme[64] = {0}, kb[16] = {0}, layout[16] = {0}, title[160] = {0};
+            int got = sscanf(start, "STATE %d %u %u %15s %63s %15s %15s %159[^\n]",
+                             &ws, &occ, &urg, mode, theme, kb, layout, title);
+            if (got >= 7) {
                 st->cur_ws = ws;
                 st->occ_mask = occ;
-                snprintf(st->title, sizeof(st->title), "%s", title);
+                st->urgent_mask = urg;
+                snprintf(st->mode_tag, sizeof(st->mode_tag), "%s", mode);
+                snprintf(st->kb_tag, sizeof(st->kb_tag), "%s", kb);
+                snprintf(st->layout_tag, sizeof(st->layout_tag), "%s", layout);
+                snprintf(st->title, sizeof(st->title), "%s", got >= 8 ? title : "");
                 if (strcmp(theme, st->theme.name) != 0) {
                     cruor_theme_load(&st->theme);
                     apply_layer_layout(st);
+                    st->last_sig[0] = '\0';
                 }
                 st->need_redraw = true;
             }
@@ -683,8 +947,12 @@ int main(void) {
     st.applied_pos = -1;
     st.applied_size = -1;
     st.cur_ws = 1;
+    st.font_main = pango_font_description_from_string("DejaVu Sans Mono 9.5");
+    st.font_small = pango_font_description_from_string("DejaVu Sans Mono 8");
     cruor_theme_load(&st.theme);
     update_cpu_pct(&st);
+    update_battery(&st);
+    update_gpu_status(&st);
 
     st.display = wl_display_connect(NULL);
     if (!st.display) {
@@ -706,48 +974,80 @@ int main(void) {
     apply_layer_layout(&st);
     wl_display_roundtrip(st.display);
 
-    ipc_connect(&st);
-    if (st.need_redraw) render_bar(&st);
+    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (tfd >= 0) {
+        struct itimerspec its = {
+            .it_value = {.tv_sec = 2, .tv_nsec = 0},
+            .it_interval = {.tv_sec = 2, .tv_nsec = 0},
+        };
+        timerfd_settime(tfd, 0, &its, NULL);
+    }
+
+    ipc_connect(&st, true);
+    if (st.need_redraw) render_bar(&st, true);
     wl_display_flush(st.display);
 
     int wl_fd = wl_display_get_fd(st.display);
-    time_t last_tick = 0;
 
     while (1) {
         if (g_reload) {
             g_reload = 0;
             cruor_theme_load(&st.theme);
             apply_layer_layout(&st);
+            st.last_sig[0] = '\0';
             st.need_redraw = true;
         }
-        time_t now = time(NULL);
-        if (now - last_tick >= 2) {
-            last_tick = now;
+        if (st.osd_until_ms > 0 && now_mono_ms() >= st.osd_until_ms) {
+            st.osd_until_ms = 0;
             st.need_redraw = true;
         }
-        if (st.need_redraw) render_bar(&st);
+        if (st.need_redraw) render_bar(&st, false);
         wl_display_flush(st.display);
 
-        struct pollfd fds[2];
-        fds[0].fd = wl_fd;
-        fds[0].events = POLLIN;
-        fds[1].fd = st.ipc_fd >= 0 ? st.ipc_fd : -1;
-        fds[1].events = POLLIN;
+        struct pollfd fds[3];
+        int nfds = 0;
+        int wl_idx = nfds++;
+        fds[wl_idx] = (struct pollfd){.fd = wl_fd, .events = POLLIN};
+        int t_idx = -1;
+        if (tfd >= 0) {
+            t_idx = nfds++;
+            fds[t_idx] = (struct pollfd){.fd = tfd, .events = POLLIN};
+        }
+        int ipc_idx = -1;
+        if (st.ipc_fd >= 0) {
+            ipc_idx = nfds++;
+            fds[ipc_idx] = (struct pollfd){.fd = st.ipc_fd, .events = POLLIN};
+        }
 
-        int rc = poll(fds, st.ipc_fd >= 0 ? 2 : 1, 2000);
+        int timeout = (st.osd_until_ms > 0) ? 250 : 2000;
+        int rc = poll(fds, (nfds_t)nfds, timeout);
         if (rc < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (fds[0].revents & POLLIN) {
+        if (fds[wl_idx].revents & POLLIN) {
             if (wl_display_dispatch(st.display) < 0) break;
         } else {
             wl_display_dispatch_pending(st.display);
         }
-        if (st.ipc_fd >= 0 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+        if (t_idx >= 0 && (fds[t_idx].revents & POLLIN)) {
+            uint64_t exp = 0;
+            while (read(tfd, &exp, sizeof(exp)) > 0) {}
+            update_cpu_pct(&st);
+            update_battery(&st);
+            update_gpu_status(&st);
+            st.need_redraw = true;
+        }
+        if (ipc_idx >= 0 && (fds[ipc_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
             process_ipc(&st);
         }
-        if (st.ipc_fd < 0) ipc_connect(&st);
+        if (st.ipc_fd < 0) ipc_connect(&st, false);
     }
+
+    free_slot(&st.slots[0]);
+    free_slot(&st.slots[1]);
+    if (st.font_main) pango_font_description_free(st.font_main);
+    if (st.font_small) pango_font_description_free(st.font_small);
+    if (tfd >= 0) close(tfd);
     return 0;
 }
