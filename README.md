@@ -1,48 +1,45 @@
 # cruor-wm
 
-[English](#english) · [Русский](#русский)
-
----
-
-<a id="english"></a>
-
-## English
-
-Minimal, low-RAM Wayland desktop environment built for **CruorLinux** (`C99` + `wlroots 0.20`).
+Minimal, low-RAM Wayland desktop environment built for **CruorLinux** (`C99` + `wlroots 0.20`, current release `v0.3.1`).
 
 ![cruor-wm crimson-noir desktop](screens/desktop-crimson.png)
 
-### Components
+## Components
 
 - `cruorwm` — tiling & floating Wayland compositor (6 workspaces, `XWayland`, UNIX socket IPC)
-- `cruorbar` — native Wayland SHM + Cairo/Pango bottom bar (`APPS` launcher, workspaces `1..6`, window state, RAM meter, theme switcher, clock)
+- `cruorbar` — native Wayland SHM + Cairo/Pango bar (`APPS` launcher, workspaces `1..6`, CPU & RAM `used/total`, clock; configurable `bottom`, `top`, `left`, or `right` placement)
 - `cruor-theme` — switches `cruorwm`, `cruorbar`, `labwc`, `foot`, `fuzzel`, and `fastfetch` across 5 dark palettes:
   - `crimson-noir` (default)
   - `forest-abyss`
   - `midnight-slate`
   - `amber-ember`
   - `plum-obsidian`
+- `cruor-browser` — launches `$BROWSER` or the first installed browser (`firefox`, `ungoogled-chromium`, `chromium`, `epiphany`)
 - `fastfetch` ASCII spire logo installed to `/usr/share/cruor-wm/fastfetch/logo.txt`
 
-### More themes
+## More Themes
 
-| `forest-abyss` | `midnight-slate` (`fuzzel`) |
+| `forest-abyss` (`bar_position = left`) | `midnight-slate` (`fuzzel`) |
 |---|---|
 | ![forest-abyss](screens/desktop-forest.png) | ![midnight-slate](screens/desktop-midnight.png) |
 
-### Configuration & Keybindings
+## Configuration & Keybindings
 
-Editable config file: `~/.config/cruor-wm/cruorwm.conf` (default template: `/usr/share/cruor-wm/cruorwm.conf`).  
-Reload changes live with `Mod + Shift + r`.
+Config file: `~/.config/cruor-wm/cruorwm.conf` (default template: `/usr/share/cruor-wm/cruorwm.conf`).
+Reload live with `Mod + Shift + r`.
 
 ```ini
 mod = Alt|Super
+bar_position = bottom
+bar_show_cpu = true
+bar_size = 0
 repeat_rate = 25
 repeat_delay = 450
 focus_follows_mouse = false
 
 bind = Mod+Return, exec, foot
-bind = Mod+d, exec, fuzzel
+bind = Mod+f, exec, fuzzel
+bind = Mod+b, exec, cruor-browser
 bind = Mod+q, close
 ```
 
@@ -52,56 +49,18 @@ Default bindings (`Mod` = `Alt` or `Super`):
 |---|---|
 | `Mod + Return` | Open `foot` terminal |
 | `Mod + Shift + Return` | Promote window to master |
-| `Mod + d` | App launcher (`fuzzel`) |
+| `Mod + f` | App launcher (`fuzzel`) |
+| `Mod + b` | Browser (`cruor-browser`) |
+| `Mod + t` / `Mod + n` | Theme menu / next theme |
+| `Print` | Region screenshot to clipboard (`grim` + `slurp` + `wl-copy`) |
+| `Shift + Print` | Full screenshot to clipboard |
+| `XF86AudioRaiseVolume` / `LowerVolume` / `Mute` | Volume control (`wpctl`) |
+| `XF86MonBrightnessUp` / `Down` | Brightness control (`brightnessctl`) |
 | `Mod + 1..6` | Switch workspace `1..6` |
 | `Mod + Shift + 1..6` | Move window to workspace `1..6` |
 | `Mod + Space` | Toggle floating mode |
-| `Mod + f` | Fullscreen |
+| `Mod + Shift + f` | Fullscreen |
 | `Mod + j` / `Mod + k` / `Mod + Tab` | Cycle windows |
-| `Mod + t` / `Mod + n` | Theme menu / next theme |
 | `Mod + Shift + r` | Reload config and theme |
-| `Mod + q` / `Alt + F4` | Close window |
+| `Mod + q` / `Mod + F4` | Close window |
 | `Mod + Shift + e` | Exit `cruorwm` |
-
----
-
-<a id="русский"></a>
-
-## Русский
-
-Лёгкое рабочее окружение на Wayland для **CruorLinux** (`C99` + `wlroots 0.20`).
-
-![cruor-wm crimson-noir](screens/desktop-crimson.png)
-
-### Что внутри
-
-- `cruorwm` — тайловый композитор с поддержкой плавающих окон (6 рабочих столов, `XWayland`, IPC-сокет).
-- `cruorbar` — нижняя панель: кнопка меню приложений (`fuzzel`), рабочие столы `1..6`, режим окна, расход ОЗУ, переключатель темы и часы.
-- `cruor-theme` — меняет цвета сразу для `cruorwm`, `cruorbar`, `labwc`, `foot`, `fuzzel` и `fastfetch`. Есть 5 тёмных тем:
-  - `crimson-noir` (по умолчанию)
-  - `forest-abyss`
-  - `midnight-slate`
-  - `amber-ember`
-  - `plum-obsidian`
-- Встроенный ASCII-логотип для `fastfetch` (`/usr/share/cruor-wm/fastfetch/logo.txt`).
-
-### Конфиг и клавиши
-
-Клавиши настраиваются в файле `~/.config/cruor-wm/cruorwm.conf` (образец лежит в `/usr/share/cruor-wm/cruorwm.conf`). После правки нажми `Mod + Shift + r`, и новые клавиши сразу заработают без перезапуска сеанса.
-
-Стандартные сочетания (`Mod` = `Alt` или `Win/Super`):
-
-| Клавиши | Действие |
-|---|---|
-| `Mod + Return` | Открыть терминал `foot` |
-| `Mod + Shift + Return` | Сделать окно главным |
-| `Mod + d` | Поиск программ (`fuzzel`) |
-| `Mod + 1..6` | Переключить рабочий стол |
-| `Mod + Shift + 1..6` | Перенести окно на другой стол |
-| `Mod + Space` | Плавающий / тайловый режим |
-| `Mod + f` | На весь экран |
-| `Mod + j` / `Mod + k` / `Mod + Tab` | Переключить фокус |
-| `Mod + t` / `Mod + n` | Меню тем / следующая тема |
-| `Mod + Shift + r` | Перезагрузить конфиг и тему |
-| `Mod + q` / `Alt + F4` | Закрыть окно |
-| `Mod + Shift + e` | Выйти из сеанса |
