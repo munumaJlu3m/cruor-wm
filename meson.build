@@ -1,5 +1,5 @@
 project('cruor-wm', 'c',
-  version: '0.4.0',
+  version: '0.5.0',
   license: 'MIT',
   default_options: [
     'c_std=c99',
@@ -18,7 +18,9 @@ xkbcommon = dependency('xkbcommon')
 cairo = dependency('cairo')
 pangocairo = dependency('pangocairo')
 pixman = dependency('pixman-1')
+libdrm = dependency('libdrm')
 libinput = dependency('libinput', required: false)
+dbus = dependency('dbus-1', required: false)
 
 wayland_scanner = find_program('wayland-scanner')
 
@@ -64,7 +66,7 @@ if xwayland_opt.allowed()
 endif
 
 wm_c_args = []
-wm_deps = [wlroots, wayland_server, xkbcommon, pixman]
+wm_deps = [wlroots, wayland_server, xkbcommon, pixman, cairo, libdrm]
 if have_xwayland
   wm_c_args += ['-DHAVE_XWAYLAND=1']
 endif
@@ -80,9 +82,19 @@ executable('cruorwm',
   install: true,
 )
 
+bar_srcs = ['src/cruorbar.c', 'src/theme.c', layer_shell_client_header, layer_shell_code, xdg_shell_header, xdg_shell_code]
+bar_deps = [wayland_client, cairo, pangocairo]
+bar_c_args = []
+if dbus.found()
+  bar_srcs += ['src/cruorbar_sni.c']
+  bar_deps += [dbus]
+  bar_c_args += ['-DHAVE_DBUS_SNI=1']
+endif
+
 executable('cruorbar',
-  ['src/cruorbar.c', 'src/theme.c', layer_shell_client_header, layer_shell_code, xdg_shell_header, xdg_shell_code],
-  dependencies: [wayland_client, cairo, pangocairo],
+  bar_srcs,
+  dependencies: bar_deps,
+  c_args: bar_c_args,
   install: true,
 )
 

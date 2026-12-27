@@ -64,11 +64,14 @@ void cruor_config_defaults(struct cruor_config *cfg) {
     cfg->focus_follows_mouse = false;
     cfg->smart_gaps = false;
     cfg->smart_borders = false;
+    cfg->swallow_enabled = true;
     cfg->master_ratio = 0.55f;
     cfg->nmaster = 1;
     cfg->xcursor_size = 24;
     cfg->tap_to_click = true;
     snprintf(cfg->kb_layout, sizeof(cfg->kb_layout), "us");
+    snprintf(cfg->swallow_terms, sizeof(cfg->swallow_terms), "foot,Alacritty,kitty,st");
+    snprintf(cfg->swallow_apps, sizeof(cfg->swallow_apps), "mpv,imv,swayimg,zathura");
 
     add_or_replace_bind(cfg, true, 0, XKB_KEY_Return, CRUOR_ACT_EXEC, 0, "foot");
     add_or_replace_bind(cfg, true, WLR_MODIFIER_SHIFT, XKB_KEY_Return, CRUOR_ACT_MASTER_PROMOTE, 0, NULL);
@@ -97,7 +100,10 @@ void cruor_config_defaults(struct cruor_config *cfg) {
     add_or_replace_bind(cfg, true, 0, XKB_KEY_i, CRUOR_ACT_NMASTER_INC, 0, NULL);
     add_or_replace_bind(cfg, true, 0, XKB_KEY_d, CRUOR_ACT_NMASTER_DEC, 0, NULL);
     add_or_replace_bind(cfg, true, 0, XKB_KEY_m, CRUOR_ACT_LAYOUT_CYCLE, 0, NULL);
-    add_or_replace_bind(cfg, true, 0, XKB_KEY_s, CRUOR_ACT_SCRATCHPAD, 0, NULL);
+    add_or_replace_bind(cfg, true, 0, XKB_KEY_o, CRUOR_ACT_OVERVIEW, 0, NULL);
+    add_or_replace_bind(cfg, true, 0, XKB_KEY_bracketleft, CRUOR_ACT_SCROLL_LEFT, 0, NULL);
+    add_or_replace_bind(cfg, true, 0, XKB_KEY_bracketright, CRUOR_ACT_SCROLL_RIGHT, 0, NULL);
+    add_or_replace_bind(cfg, true, 0, XKB_KEY_s, CRUOR_ACT_SCRATCHPAD, 0, "default");
     add_or_replace_bind(cfg, true, WLR_MODIFIER_SHIFT, XKB_KEY_s, CRUOR_ACT_STICKY, 0, NULL);
     add_or_replace_bind(cfg, true, 0, XKB_KEY_r, CRUOR_ACT_RESIZE_MODE, 0, NULL);
     add_or_replace_bind(cfg, true, 0, XKB_KEY_comma, CRUOR_ACT_OUTPUT_FOCUS_NEXT, 0, NULL);
@@ -223,7 +229,13 @@ static void parse_bind_line(struct cruor_config *cfg, char *rhs) {
     else if (strcasecmp(act_str, "nmaster_inc") == 0) act = CRUOR_ACT_NMASTER_INC;
     else if (strcasecmp(act_str, "nmaster_dec") == 0) act = CRUOR_ACT_NMASTER_DEC;
     else if (strcasecmp(act_str, "layout_cycle") == 0) act = CRUOR_ACT_LAYOUT_CYCLE;
-    else if (strcasecmp(act_str, "scratchpad") == 0) act = CRUOR_ACT_SCRATCHPAD;
+    else if (strcasecmp(act_str, "scroll_left") == 0) act = CRUOR_ACT_SCROLL_LEFT;
+    else if (strcasecmp(act_str, "scroll_right") == 0) act = CRUOR_ACT_SCROLL_RIGHT;
+    else if (strcasecmp(act_str, "overview") == 0) act = CRUOR_ACT_OVERVIEW;
+    else if (strcasecmp(act_str, "scratchpad") == 0) {
+        act = CRUOR_ACT_SCRATCHPAD;
+        if (!*arg) arg = "default";
+    }
     else if (strcasecmp(act_str, "sticky") == 0) act = CRUOR_ACT_STICKY;
     else if (strcasecmp(act_str, "resize_mode") == 0) act = CRUOR_ACT_RESIZE_MODE;
     else if (strcasecmp(act_str, "output_focus_next") == 0) act = CRUOR_ACT_OUTPUT_FOCUS_NEXT;
@@ -339,6 +351,12 @@ static bool parse_config_file(struct cruor_config *cfg, const char *path) {
             cfg->smart_gaps = parse_bool_val(v);
         } else if (strcasecmp(k, "smart_borders") == 0) {
             cfg->smart_borders = parse_bool_val(v);
+        } else if (strcasecmp(k, "swallow") == 0 || strcasecmp(k, "swallow_enabled") == 0) {
+            cfg->swallow_enabled = parse_bool_val(v);
+        } else if (strcasecmp(k, "swallow_terms") == 0) {
+            snprintf(cfg->swallow_terms, sizeof(cfg->swallow_terms), "%s", v);
+        } else if (strcasecmp(k, "swallow_apps") == 0) {
+            snprintf(cfg->swallow_apps, sizeof(cfg->swallow_apps), "%s", v);
         } else if (strcasecmp(k, "master_ratio") == 0) {
             float mr = (float)atof(v);
             if (mr >= 0.25f && mr <= 0.85f) cfg->master_ratio = mr;
@@ -402,6 +420,12 @@ bool cruor_config_load(struct cruor_config *cfg) {
     }
     if (parse_config_file(cfg, "/etc/cruor-wm/cruorwm.conf")) return true;
     return parse_config_file(cfg, "/usr/share/cruor-wm/cruorwm.conf");
+}
+
+bool cruor_config_main_mod_active(const struct cruor_config *cfg, uint32_t pressed) {
+    uint32_t m = pressed & CRUOR_ALL_MODS;
+    if ((m & cfg->main_mod) == 0) return false;
+    return (m & ~cfg->main_mod) == 0;
 }
 
 static bool mods_match(const struct cruor_config *cfg, const struct cruor_keybind *b, uint32_t pressed) {

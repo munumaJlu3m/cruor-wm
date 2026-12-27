@@ -17,13 +17,14 @@ struct cruor_theme {
     char accent_hex[16];
     char fg_hex[16];
     char fg_dim_hex[16];
+    char wallpaper[256];
     int gap;
     int border_width;
     int bar_height;
     int bar_pos; /* 0=bottom, 1=top, 2=left, 3=right */
     int bar_size;
     bool bar_show_cpu;
-    char bar_modules[128];
+    char bar_modules[192];
     char bar_sep[16];
 };
 

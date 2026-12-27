@@ -11,6 +11,18 @@ static void copy_str(char *dst, size_t cap, const char *src) {
     snprintf(dst, cap, "%s", src);
 }
 
+static void copy_path(char *dst, size_t cap, const char *src) {
+    if (!src || !cap) return;
+    if (src[0] == '~' && (src[1] == '/' || src[1] == '\0')) {
+        const char *home = getenv("HOME");
+        if (home && *home) {
+            snprintf(dst, cap, "%s%s", home, src + 1);
+            return;
+        }
+    }
+    snprintf(dst, cap, "%s", src);
+}
+
 static char *trim_ws(char *s) {
     while (*s && isspace((unsigned char)*s)) s++;
     size_t len = strlen(s);
@@ -31,13 +43,14 @@ void cruor_theme_defaults(struct cruor_theme *t) {
     copy_str(t->accent_hex, sizeof(t->accent_hex), "#a83244");
     copy_str(t->fg_hex, sizeof(t->fg_hex), "#e6d5d8");
     copy_str(t->fg_dim_hex, sizeof(t->fg_dim_hex), "#846d72");
+    t->wallpaper[0] = '\0';
     t->gap = 8;
     t->border_width = 2;
     t->bar_height = 28;
     t->bar_pos = 0;
     t->bar_size = 0;
     t->bar_show_cpu = true;
-    copy_str(t->bar_modules, sizeof(t->bar_modules), "gpu kb bat cpu ram clock");
+    copy_str(t->bar_modules, sizeof(t->bar_modules), "tray gpu net bt dnd vol kb bat temp cpu ram clock");
     copy_str(t->bar_sep, sizeof(t->bar_sep), "");
 }
 
@@ -69,6 +82,7 @@ static bool parse_theme_file(struct cruor_theme *t, const char *path) {
         else if (strcmp(k, "accent") == 0) copy_str(t->accent_hex, sizeof(t->accent_hex), v);
         else if (strcmp(k, "fg") == 0) copy_str(t->fg_hex, sizeof(t->fg_hex), v);
         else if (strcmp(k, "fg_dim") == 0) copy_str(t->fg_dim_hex, sizeof(t->fg_dim_hex), v);
+        else if (strcmp(k, "wallpaper") == 0) copy_path(t->wallpaper, sizeof(t->wallpaper), v);
         else if (strcmp(k, "gap") == 0) t->gap = atoi(v);
         else if (strcmp(k, "border_width") == 0) t->border_width = atoi(v);
         else if (strcmp(k, "bar_height") == 0) t->bar_height = atoi(v);

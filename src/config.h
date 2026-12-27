@@ -26,6 +26,9 @@ enum cruor_action {
     CRUOR_ACT_NMASTER_INC,
     CRUOR_ACT_NMASTER_DEC,
     CRUOR_ACT_LAYOUT_CYCLE,
+    CRUOR_ACT_SCROLL_LEFT,
+    CRUOR_ACT_SCROLL_RIGHT,
+    CRUOR_ACT_OVERVIEW,
     CRUOR_ACT_SCRATCHPAD,
     CRUOR_ACT_STICKY,
     CRUOR_ACT_RESIZE_MODE,
@@ -74,6 +77,7 @@ struct cruor_config {
     bool focus_follows_mouse;
     bool smart_gaps;
     bool smart_borders;
+    bool swallow_enabled;
     float master_ratio;
     int nmaster;
     char kb_layout[64];
@@ -84,6 +88,8 @@ struct cruor_config {
     bool has_accel_speed;
     char xcursor_theme[64];
     int xcursor_size;
+    char swallow_terms[192];
+    char swallow_apps[192];
 
     struct cruor_keybind binds[CRUOR_MAX_BINDS];
     int n_binds;
@@ -100,6 +106,7 @@ struct cruor_config {
 
 void cruor_config_defaults(struct cruor_config *cfg);
 bool cruor_config_load(struct cruor_config *cfg);
+bool cruor_config_main_mod_active(const struct cruor_config *cfg, uint32_t pressed);
 const struct cruor_keybind *cruor_config_match_bind(
     const struct cruor_config *cfg,
     uint32_t mods,

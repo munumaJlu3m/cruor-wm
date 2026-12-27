@@ -1,8 +1,9 @@
 #!/bin/sh
 set -eu
 
-THEME_DIR="/usr/share/cruor-wm/themes"
+SYS_THEME_DIR="/usr/share/cruor-wm/themes"
 CFG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+USER_THEME_DIR="$CFG_HOME/cruor-wm/themes"
 WM_CFG="$CFG_HOME/cruor-wm"
 FOOT_CFG="$CFG_HOME/foot"
 FUZZEL_CFG="$CFG_HOME/fuzzel"
@@ -13,24 +14,185 @@ SWAYLOCK_CFG="$CFG_HOME/swaylock"
 BTOP_CFG="$CFG_HOME/btop/themes"
 GTK3_CFG="$CFG_HOME/gtk-3.0"
 GTK4_CFG="$CFG_HOME/gtk-4.0"
+QT5_CFG="$CFG_HOME/qt5ct"
+QT6_CFG="$CFG_HOME/qt6ct"
+
+find_theme_file() {
+    name="$1"
+    if [ -f "$USER_THEME_DIR/${name}.conf" ]; then
+        printf '%s\n' "$USER_THEME_DIR/${name}.conf"
+        return 0
+    fi
+    if [ -f "$SYS_THEME_DIR/${name}.conf" ]; then
+        printf '%s\n' "$SYS_THEME_DIR/${name}.conf"
+        return 0
+    fi
+    return 1
+}
 
 list_themes() {
-    for f in "$THEME_DIR"/*.conf; do
-        [ -f "$f" ] && basename "$f" .conf
+    seen=""
+    for dir in "$SYS_THEME_DIR" "$USER_THEME_DIR"; do
+        [ -d "$dir" ] || continue
+        for f in "$dir"/*.conf; do
+            [ -f "$f" ] || continue
+            nm="$(basename "$f" .conf)"
+            case " $seen " in
+                *" $nm "*) ;;
+                *) seen="$seen $nm"; printf '%s\n' "$nm" ;;
+            esac
+        done
     done
+}
+
+hex_to_argb_ff() {
+    printf '#ff%s' "${1#\#}"
+}
+
+hex_no_hash() {
+    printf '%s' "${1#\#}"
+}
+
+write_qt_scheme() {
+    qdir="$1"
+    mkdir -p "$qdir/colors"
+    c_bg="$(hex_to_argb_ff "$bg")"
+    c_bar="$(hex_to_argb_ff "$bar_bg")"
+    c_surf="$(hex_to_argb_ff "$surface")"
+    c_act="$(hex_to_argb_ff "$border_active")"
+    c_inact="$(hex_to_argb_ff "$border_inactive")"
+    c_acc="$(hex_to_argb_ff "$accent")"
+    c_fg="$(hex_to_argb_ff "$fg")"
+    c_dim="$(hex_to_argb_ff "$fg_dim")"
+
+    cat > "$qdir/colors/cruor.conf" <<EOF
+[ColorScheme]
+active_colors=${c_fg}, ${c_bar}, ${c_surf}, ${c_inact}, ${c_bg}, ${c_surf}, ${c_fg}, ${c_fg}, ${c_fg}, ${c_bg}, ${c_bg}, ${c_bg}, ${c_act}, ${c_fg}, ${c_acc}, ${c_acc}, ${c_bar}, ${c_fg}, ${c_bar}, ${c_fg}, ${c_dim}
+disabled_colors=${c_dim}, ${c_bar}, ${c_surf}, ${c_inact}, ${c_bg}, ${c_surf}, ${c_dim}, ${c_dim}, ${c_dim}, ${c_bg}, ${c_bg}, ${c_bg}, ${c_surf}, ${c_dim}, ${c_dim}, ${c_dim}, ${c_bar}, ${c_dim}, ${c_bar}, ${c_dim}, ${c_dim}
+inactive_colors=${c_fg}, ${c_bar}, ${c_surf}, ${c_inact}, ${c_bg}, ${c_surf}, ${c_fg}, ${c_fg}, ${c_fg}, ${c_bg}, ${c_bg}, ${c_bg}, ${c_surf}, ${c_fg}, ${c_acc}, ${c_acc}, ${c_bar}, ${c_fg}, ${c_bar}, ${c_fg}, ${c_dim}
+EOF
+
+    qconf="$qdir/$(basename "$qdir").conf"
+    if [ ! -f "$qconf" ]; then
+        cat > "$qconf" <<EOF
+[Appearance]
+color_scheme_path=$qdir/colors/cruor.conf
+custom_palette=true
+standard_dialogs=default
+EOF
+    fi
+}
+
+write_gtk_css() {
+    gdir="$1"
+    cat > "$gdir/settings.ini" <<EOF
+[Settings]
+gtk-application-prefer-dark-theme=1
+gtk-font-name=DejaVu Sans 10
+gtk-cursor-theme-size=24
+EOF
+    cat > "$gdir/gtk.css" <<EOF
+@define-color cruor_bg ${bg};
+@define-color cruor_bar ${bar_bg};
+@define-color cruor_surface ${surface};
+@define-color cruor_border_active ${border_active};
+@define-color cruor_border_inactive ${border_inactive};
+@define-color cruor_accent ${accent};
+@define-color cruor_fg ${fg};
+@define-color cruor_fg_dim ${fg_dim};
+
+@define-color theme_bg_color @cruor_bg;
+@define-color theme_fg_color @cruor_fg;
+@define-color theme_base_color @cruor_bar;
+@define-color theme_text_color @cruor_fg;
+@define-color theme_selected_bg_color @cruor_border_active;
+@define-color theme_selected_fg_color @cruor_fg;
+@define-color borders @cruor_border_inactive;
+@define-color window_bg_color @cruor_bg;
+@define-color window_fg_color @cruor_fg;
+@define-color view_bg_color @cruor_bar;
+@define-color view_fg_color @cruor_fg;
+@define-color headerbar_bg_color @cruor_bar;
+@define-color headerbar_fg_color @cruor_fg;
+@define-color card_bg_color @cruor_surface;
+@define-color card_fg_color @cruor_fg;
+@define-color popover_bg_color @cruor_bar;
+@define-color popover_fg_color @cruor_fg;
+@define-color accent_bg_color @cruor_accent;
+@define-color accent_fg_color @cruor_fg;
+@define-color accent_color @cruor_accent;
+
+window, .background, dialog {
+    background-color: @cruor_bg;
+    color: @cruor_fg;
+}
+headerbar, .titlebar, menubar, toolbar {
+    background-color: @cruor_bar;
+    color: @cruor_fg;
+    border-bottom: 1px solid @cruor_border_inactive;
+    box-shadow: none;
+}
+button {
+    background-color: @cruor_surface;
+    color: @cruor_fg;
+    border: 1px solid @cruor_border_inactive;
+    border-radius: 0;
+    box-shadow: none;
+}
+button:hover {
+    border-color: @cruor_border_active;
+}
+button:checked, button.suggested-action {
+    background-color: @cruor_border_active;
+    color: @cruor_fg;
+}
+entry, textview, list, treeview {
+    background-color: @cruor_bar;
+    color: @cruor_fg;
+    border: 1px solid @cruor_border_inactive;
+    border-radius: 0;
+}
+entry:focus {
+    border-color: @cruor_accent;
+}
+selection, *:selected {
+    background-color: @cruor_border_active;
+    color: @cruor_fg;
+}
+scrollbar slider {
+    background-color: @cruor_border_inactive;
+    border-radius: 0;
+}
+scrollbar slider:hover {
+    background-color: @cruor_accent;
+}
+popover, popover > contents, menu {
+    background-color: @cruor_bar;
+    color: @cruor_fg;
+    border: 1px solid @cruor_border_active;
+    border-radius: 0;
+}
+tooltip, tooltip > * {
+    background-color: @cruor_surface;
+    color: @cruor_fg;
+    border: 1px solid @cruor_border_active;
+    border-radius: 0;
+}
+EOF
 }
 
 apply_theme() {
     name="$1"
-    src="$THEME_DIR/${name}.conf"
-    if [ ! -f "$src" ]; then
+    apply_sys="${2:-0}"
+    src="$(find_theme_file "$name" || true)"
+    if [ -z "$src" ]; then
         echo "Unknown theme: $name" >&2
         list_themes >&2
         exit 1
     fi
 
     bg=""; bar_bg=""; surface=""; border_active=""; border_inactive=""; accent=""; fg=""; fg_dim=""
-    gap=8; border_width=2; bar_height=28
+    wallpaper=""; gap=8; border_width=2; bar_height=28
     while IFS='=' read -r k v || [ -n "$k" ]; do
         k="$(printf '%s' "$k" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
         case "$k" in ''|\#*) continue ;; esac
@@ -45,6 +207,7 @@ apply_theme() {
             accent) accent="$v" ;;
             fg) fg="$v" ;;
             fg_dim) fg_dim="$v" ;;
+            wallpaper) wallpaper="$v" ;;
             gap) gap="$v" ;;
             border_width) border_width="$v" ;;
             bar_height) bar_height="$v" ;;
@@ -62,18 +225,18 @@ font=DejaVu Sans Mono:size=10.5
 pad=10x10
 
 [colors-dark]
-background=${bg#\#}
-foreground=${fg#\#}
-regular0=${bar_bg#\#}
-regular1=${accent#\#}
-regular2=${border_active#\#}
-regular3=${accent#\#}
-regular4=${border_active#\#}
-regular5=${accent#\#}
-regular6=${fg#\#}
-regular7=${fg#\#}
-bright0=${fg_dim#\#}
-bright7=${fg#\#}
+background=$(hex_no_hash "$bg")
+foreground=$(hex_no_hash "$fg")
+regular0=$(hex_no_hash "$bar_bg")
+regular1=$(hex_no_hash "$accent")
+regular2=$(hex_no_hash "$border_active")
+regular3=$(hex_no_hash "$accent")
+regular4=$(hex_no_hash "$border_active")
+regular5=$(hex_no_hash "$accent")
+regular6=$(hex_no_hash "$fg")
+regular7=$(hex_no_hash "$fg")
+bright0=$(hex_no_hash "$fg_dim")
+bright7=$(hex_no_hash "$fg")
 EOF
 
     cat > "$FUZZEL_CFG/fuzzel.ini" <<EOF
@@ -88,13 +251,13 @@ vertical-pad=12
 inner-pad=6
 
 [colors]
-background=${bar_bg#\#}f2
-text=${fg#\#}ff
-match=${accent#\#}ff
-selection=${surface#\#}ff
-selection-text=${fg#\#}ff
-selection-match=${accent#\#}ff
-border=${border_active#\#}ff
+background=$(hex_no_hash "$bar_bg")f2
+text=$(hex_no_hash "$fg")ff
+match=$(hex_no_hash "$accent")ff
+selection=$(hex_no_hash "$surface")ff
+selection-text=$(hex_no_hash "$fg")ff
+selection-match=$(hex_no_hash "$accent")ff
+border=$(hex_no_hash "$border_active")ff
 
 [border]
 width=2
@@ -114,14 +277,14 @@ padding=10
 EOF
 
     cat > "$SWAYLOCK_CFG/config" <<EOF
-color=${bg#\#}
-inside-color=${bar_bg#\#}
-ring-color=${border_active#\#}
-key-hl-color=${accent#\#}
-bs-hl-color=${accent#\#}
-text-color=${fg#\#}
+color=$(hex_no_hash "$bg")
+inside-color=$(hex_no_hash "$bar_bg")
+ring-color=$(hex_no_hash "$border_active")
+key-hl-color=$(hex_no_hash "$accent")
+bs-hl-color=$(hex_no_hash "$accent")
+text-color=$(hex_no_hash "$fg")
 line-color=00000000
-separator-color=${surface#\#}
+separator-color=$(hex_no_hash "$surface")
 indicator-radius=80
 indicator-thickness=6
 show-failed-attempts
@@ -143,22 +306,47 @@ theme[proc_box]="${border_inactive}"
 theme[div_line]="${border_inactive}"
 EOF
 
-    for gdir in "$GTK3_CFG" "$GTK4_CFG"; do
-        cat > "$gdir/settings.ini" <<EOF
-[Settings]
-gtk-application-prefer-dark-theme=1
-gtk-font-name=DejaVu Sans 10
-gtk-cursor-theme-size=24
-EOF
-    done
+    write_gtk_css "$GTK3_CFG"
+    write_gtk_css "$GTK4_CFG"
+    write_qt_scheme "$QT5_CFG"
+    write_qt_scheme "$QT6_CFG"
 
     cat > "$WM_CFG/tty-palette.sh" <<EOF
 if [ "\${TERM:-}" = "linux" ]; then
     printf '\033]P0%s\033]P1%s\033]P2%s\033]P3%s\033]P4%s\033]P5%s\033]P6%s\033]P7%s' \
-        "${bg#\#}" "${accent#\#}" "${border_active#\#}" "${accent#\#}" \
-        "${border_active#\#}" "${accent#\#}" "${fg#\#}" "${fg#\#}"
+        "$(hex_no_hash "$bg")" "$(hex_no_hash "$accent")" "$(hex_no_hash "$border_active")" "$(hex_no_hash "$accent")" \
+        "$(hex_no_hash "$border_active")" "$(hex_no_hash "$accent")" "$(hex_no_hash "$fg")" "$(hex_no_hash "$fg")"
 fi
 EOF
+
+    cat > "$WM_CFG/ly-theme.ini" <<EOF
+# CruorLinux ly palette snippet (${name})
+bg = 0x00$(hex_no_hash "$bg")
+fg = 0x00$(hex_no_hash "$fg")
+border_fg = 0x00$(hex_no_hash "$border_active")
+error_fg = 0x00$(hex_no_hash "$accent")
+input_fg = 0x00$(hex_no_hash "$fg")
+EOF
+
+    cat > "$WM_CFG/limine-theme.conf" <<EOF
+# CruorLinux Limine palette snippet (${name})
+interface_branding_color: $(hex_no_hash "$accent")
+term_background: $(hex_no_hash "$bg")
+term_foreground: $(hex_no_hash "$fg")
+term_background_bright: $(hex_no_hash "$surface")
+term_foreground_bright: $(hex_no_hash "$fg")
+term_palette: $(hex_no_hash "$bar_bg");$(hex_no_hash "$accent");$(hex_no_hash "$border_active");$(hex_no_hash "$accent");$(hex_no_hash "$border_active");$(hex_no_hash "$accent");$(hex_no_hash "$fg_dim");$(hex_no_hash "$fg")
+EOF
+
+    if [ "$apply_sys" -eq 1 ] && [ "$(id -u)" -eq 0 ]; then
+        if [ -f /etc/ly/config.ini ]; then
+            sed -i \
+                -e "s/^bg = .*/bg = 0x00$(hex_no_hash "$bg")/" \
+                -e "s/^fg = .*/fg = 0x00$(hex_no_hash "$fg")/" \
+                -e "s/^border_fg = .*/border_fg = 0x00$(hex_no_hash "$border_active")/" \
+                /etc/ly/config.ini || true
+        fi
+    fi
 
     ff_ansi="31"
     case "$name" in
@@ -214,10 +402,19 @@ window.active.title.bg.color: $bar_bg
 window.inactive.title.bg.color: $bg
 window.active.label.text.color: $fg
 window.inactive.label.text.color: $fg_dim
+window.active.button.unpressed.image.color: $fg
+window.inactive.button.unpressed.image.color: $fg_dim
+window.button.width: 24
+window.button.height: 24
+menu.border.width: 1
+menu.border.color: $border_active
 menu.items.bg.color: $bar_bg
 menu.items.text.color: $fg
 menu.items.active.bg.color: $surface
 menu.items.active.text.color: $accent
+osd.bg.color: $bar_bg
+osd.border.color: $border_active
+osd.label.text.color: $fg
 EOF
 
     sock="${CRUORWM_SOCK:-${XDG_RUNTIME_DIR:-/tmp/cruorwm-$(id -u)}/cruorwm.sock}"
@@ -233,6 +430,83 @@ EOF
     if pgrep -x labwc >/dev/null 2>&1; then
         labwc --reconfigure 2>/dev/null || true
     fi
+}
+
+import_base16() {
+    yaml="$1"
+    [ -f "$yaml" ] || { echo "File not found: $yaml" >&2; exit 1; }
+    b00=""; b01=""; b02=""; b03=""; b04=""; b05=""; b08=""; b0D=""; slug=""
+    while IFS=':' read -r k v || [ -n "$k" ]; do
+        k="$(printf '%s' "$k" | tr -d ' \t')"
+        v="$(printf '%s' "$v" | sed 's/^[[:space:]]*//;s/[[:space:]]*#.*$//;s/^"//;s/"$//;s/^'\''//;s/'\''$//;s/[[:space:]]*$//')"
+        case "$k" in
+            base00) b00="${v#\#}" ;;
+            base01) b01="${v#\#}" ;;
+            base02) b02="${v#\#}" ;;
+            base03) b03="${v#\#}" ;;
+            base04) b04="${v#\#}" ;;
+            base05) b05="${v#\#}" ;;
+            base08) b08="${v#\#}" ;;
+            base0D|base0d) b0D="${v#\#}" ;;
+            slug) slug="$v" ;;
+            scheme) [ -z "$slug" ] && slug="$v" ;;
+        esac
+    done < "$yaml"
+    [ -n "$b00" ] && [ -n "$b05" ] && [ -n "$b08" ] || {
+        echo "Invalid base16 file: missing base00/base05/base08" >&2
+        exit 1
+    }
+    [ -n "$slug" ] || slug="$(basename "$yaml" | sed 's/\.[^.]*$//')"
+    slug="$(printf '%s' "$slug" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g;s/--*/-/g;s/^-//;s/-$//')"
+    [ -n "$slug" ] || slug="base16-custom"
+    mkdir -p "$USER_THEME_DIR"
+    out="$USER_THEME_DIR/${slug}.conf"
+    cat > "$out" <<EOF
+name = ${slug}
+bg = #${b00}
+bar_bg = #${b01:-$b00}
+surface = #${b02:-$b01}
+border_active = #${b0D:-$b08}
+border_inactive = #${b03:-$b02}
+accent = #${b08}
+fg = #${b05}
+fg_dim = #${b04:-$b03}
+gap = 8
+border_width = 2
+bar_height = 28
+EOF
+    printf 'Imported %s -> %s\n' "$slug" "$out"
+    apply_theme "$slug"
+}
+
+new_theme() {
+    raw="$1"
+    slug="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]/-/g;s/^-//;s/-$//')"
+    [ -n "$slug" ] || { echo "Invalid theme name: $raw" >&2; exit 1; }
+    mkdir -p "$USER_THEME_DIR"
+    out="$USER_THEME_DIR/${slug}.conf"
+    cur="crimson-noir"
+    [ -f "$WM_CFG/current" ] && cur="$(cat "$WM_CFG/current")"
+    base_file="$(find_theme_file "$cur" || find_theme_file crimson-noir || true)"
+    if [ -n "$base_file" ]; then
+        sed "s/^name = .*/name = ${slug}/" "$base_file" > "$out"
+    else
+        cat > "$out" <<EOF
+name = ${slug}
+bg = #0b090a
+bar_bg = #120d10
+surface = #1c1317
+border_active = #8b2232
+border_inactive = #2a161b
+accent = #a83244
+fg = #e6d5d8
+fg_dim = #846d72
+gap = 8
+border_width = 2
+bar_height = 28
+EOF
+    fi
+    printf 'Created %s\n' "$out"
 }
 
 cmd="${1:-}"
@@ -270,12 +544,24 @@ case "$cmd" in
             [ -n "$choice" ] && apply_theme "$choice"
         fi
         ;;
+    import-base16)
+        [ -n "${2:-}" ] || { echo "Usage: cruor-theme import-base16 <file.yaml>" >&2; exit 1; }
+        import_base16 "$2"
+        ;;
+    new)
+        [ -n "${2:-}" ] || { echo "Usage: cruor-theme new <name>" >&2; exit 1; }
+        new_theme "$2"
+        ;;
     set)
-        [ -n "${2:-}" ] || { echo "Usage: cruor-theme set <name>" >&2; exit 1; }
-        apply_theme "$2"
+        [ -n "${2:-}" ] || { echo "Usage: cruor-theme set <name> [--system]" >&2; exit 1; }
+        if [ "${3:-}" = "--system" ]; then
+            apply_theme "$2" 1
+        else
+            apply_theme "$2" 0
+        fi
         ;;
     ""|--help|-h)
-        echo "Usage: cruor-theme <list|current|next|menu|set <name>|<name>>"
+        echo "Usage: cruor-theme <list|current|next|menu|set <name> [--system]|new <name>|import-base16 <file>|<name>>"
         ;;
     *)
         apply_theme "$cmd"
