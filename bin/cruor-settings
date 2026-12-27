@@ -98,7 +98,9 @@ def _run_settings(stdscr: curses.window) -> None:
             act = _menu(stdscr, "Wallpaper", ["Pick from ~/Pictures", "Clear wallpaper"])
             if act == "Pick from ~/Pictures" and shutil.which("cruor-wallpaper"):
                 curses.endwin()
-                subprocess.run(["cruor-wallpaper", "--pick"], check=False)
+                res = subprocess.run(["cruor-wallpaper", "--pick"], check=False)
+                if res.returncode != 0:
+                    input("\nWallpaper command failed. Press Enter to return...")
                 stdscr.refresh()
             elif act == "Clear wallpaper" and shutil.which("cruor-wallpaper"):
                 subprocess.run(["cruor-wallpaper", "--clear"], check=False)
@@ -112,6 +114,8 @@ def _run_settings(stdscr: curses.window) -> None:
                 _set_conf_kv("kb_layout", lay)
                 if "," in lay:
                     _set_conf_kv("kb_options", "grp:alt_shift_toggle")
+                else:
+                    _set_conf_kv("kb_options", "")
         elif choice == "Monitors (wlr-randr)":
             curses.endwin()
             if shutil.which("wlr-randr"):

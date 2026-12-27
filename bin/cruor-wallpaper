@@ -16,10 +16,29 @@ import zlib
 from pathlib import Path
 
 CFG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-CACHE_HOME = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+DATA_HOME = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
 WALL_CONF = CFG_HOME / "cruor-wm" / "wallpaper.conf"
-WALL_CACHE = CACHE_HOME / "cruor-wm" / "wallpapers"
-IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".avif", ".bmp", ".ppm"}
+WALL_CACHE = DATA_HOME / "cruor-wm" / "wallpapers"
+
+
+def _has_pil() -> bool:
+    try:
+        import PIL.Image  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _supported_exts() -> set[str]:
+    exts = {".png", ".ppm"}
+    if shutil.which("djpeg"):
+        exts.update({".jpg", ".jpeg"})
+    if _has_pil() or shutil.which("magick") or shutil.which("ffmpeg"):
+        exts.update({".jpg", ".jpeg", ".webp", ".avif", ".bmp"})
+    return exts
+
+
+IMG_EXTS = _supported_exts()
 VALID_MODES = ("fill", "fit", "stretch", "center", "tile")
 
 
@@ -154,10 +173,19 @@ def _target_resolution(output_name: str = "") -> tuple[int, int]:
 
 def _decode_to_rgb(src: Path, max_w: int, max_h: int) -> tuple[int, int, bytes] | None:
     ext = src.suffix.lower()
+    if ext == ".ppm":
+        w, h, px = _parse_ppm(src.read_bytes())
+        return _downscale_rgb(px, w, h, max_w, max_h)
     if ext in (".jpg", ".jpeg") and shutil.which("djpeg"):
-        res = subprocess.run(["djpeg", "-pnm", str(src)], capture_output=True, check=False)
+        res = subprocess.run(["djpeg", "-pnm", "-scale", "1/2", str(src)], capture_output=True, check=False)
+        if res.returncode != 0 or not res.stdout:
+            res = subprocess.run(["djpeg", "-pnm", str(src)], capture_output=True, check=False)
         if res.returncode == 0 and res.stdout:
             w, h, px = _parse_ppm(res.stdout)
+            if w < max_w and h < max_h:
+                full = subprocess.run(["djpeg", "-pnm", str(src)], capture_output=True, check=False)
+                if full.returncode == 0 and full.stdout:
+                    w, h, px = _parse_ppm(full.stdout)
             return _downscale_rgb(px, w, h, max_w, max_h)
     try:
         from PIL import Image  # type: ignore
@@ -199,11 +227,11 @@ def _convert_to_cached_png(src: Path, max_w: int, max_h: int, *, blur: bool = Fa
         shutil.copy2(src, dest)
         return dest
 
-    rgb_info = _decode_to_rgb(src, 480 if blur else max_w, 270 if blur else max_h)
+    rgb_info = _decode_to_rgb(src, 320 if blur else max_w, 180 if blur else max_h)
     if rgb_info is not None:
         w, h, px = rgb_info
         if blur:
-            px = _box_blur_rgb(px, w, h, radius=6)
+            px = _box_blur_rgb(px, w, h, radius=5)
         dest.write_bytes(_encode_png(px, w, h))
         return dest
 
@@ -326,14 +354,11 @@ def _pick_image(search_dir: Path) -> Path | None:
     if not sel:
         return None
     chosen = search_dir / sel
-    if chosen.is_file() and shutil.which("swayimg"):
-        # Optional quick preview confirmation
-        pass
     return chosen if chosen.is_file() else None
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(prog="cruor-wallpaper", description="Set wallpaper for cruorwm (PNG/JPEG/WebP/AVIF)")
+    ap = argparse.ArgumentParser(prog="cruor-wallpaper", description="Set wallpaper for cruorwm (PNG/PPM/JPEG; WebP/AVIF with optional magick/ffmpeg/Pillow)")
     ap.add_argument("path", nargs="?", default="", help="Path to wallpaper image")
     ap.add_argument("--mode", default="fill", choices=VALID_MODES)
     ap.add_argument("--output", default="", help="Apply only to specified output (e.g. DP-1)")

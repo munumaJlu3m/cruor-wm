@@ -22,6 +22,7 @@
 #include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
@@ -172,10 +173,16 @@ struct bar_state {
 };
 
 static volatile sig_atomic_t g_reload = 0;
+static volatile sig_atomic_t g_chld = 0;
 
 static void on_sigusr1(int sig) {
     (void)sig;
     g_reload = 1;
+}
+
+static void on_sigchld(int sig) {
+    (void)sig;
+    g_chld = 1;
 }
 
 static int64_t now_mono_ms(void) {
@@ -480,7 +487,7 @@ static void update_vol_status(struct bar_state *st) {
         return;
     }
     char line[96];
-    if (!read_cmd_line("wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null", line, sizeof(line))) {
+    if (!read_cmd_line("LC_ALL=C wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null", line, sizeof(line))) {
         st->vol_str[0] = '\0';
         return;
     }
@@ -519,11 +526,19 @@ static unsigned long long read_ull_file(const char *path) {
 static void update_net_bt_status(struct bar_state *st) {
     st->net_str[0] = '\0';
     char active_iface[64] = {0};
+    char wifi_iface[64] = {0};
+    char phys_iface[64] = {0};
+    char any_iface[64] = {0};
     DIR *d = opendir("/sys/class/net");
     if (d) {
         struct dirent *ent;
         while ((ent = readdir(d)) != NULL) {
             if (ent->d_name[0] == '.' || strcmp(ent->d_name, "lo") == 0) continue;
+            if (strncmp(ent->d_name, "wg", 2) == 0 || strncmp(ent->d_name, "tun", 3) == 0 ||
+                strncmp(ent->d_name, "tap", 3) == 0 || strncmp(ent->d_name, "veth", 4) == 0 ||
+                strncmp(ent->d_name, "docker", 6) == 0 || strncmp(ent->d_name, "br-", 3) == 0) {
+                continue;
+            }
             char op[320], state[32] = {0};
             snprintf(op, sizeof(op), "/sys/class/net/%s/operstate", ent->d_name);
             FILE *f = fopen(op, "r");
@@ -532,25 +547,41 @@ static void update_net_bt_status(struct bar_state *st) {
             fclose(f);
             if (!up) continue;
 
-            snprintf(active_iface, sizeof(active_iface), "%.63s", ent->d_name);
-            char wdir[320];
+            char wdir[320], ddir[320];
             snprintf(wdir, sizeof(wdir), "/sys/class/net/%s/wireless", ent->d_name);
+            snprintf(ddir, sizeof(ddir), "/sys/class/net/%s/device", ent->d_name);
             if (access(wdir, F_OK) == 0) {
-                char ssid[48] = {0};
-                if (st->have_iwctl) {
-                    char cmd[384];
-                    snprintf(cmd, sizeof(cmd),
-                             "iwctl station '%s' show 2>/dev/null | sed -n 's/.*Connected network[[:space:]]*//p' | head -n1",
-                             ent->d_name);
-                    read_cmd_line(cmd, ssid, sizeof(ssid));
+                if (!wifi_iface[0] || strcmp(ent->d_name, wifi_iface) < 0) {
+                    snprintf(wifi_iface, sizeof(wifi_iface), "%.63s", ent->d_name);
                 }
-                if (ssid[0]) snprintf(st->net_str, sizeof(st->net_str), "WIFI %.14s", ssid);
-                else snprintf(st->net_str, sizeof(st->net_str), "WIFI");
-                break;
+            } else if (access(ddir, F_OK) == 0) {
+                if (!phys_iface[0] || strcmp(ent->d_name, phys_iface) < 0) {
+                    snprintf(phys_iface, sizeof(phys_iface), "%.63s", ent->d_name);
+                }
+            } else if (!any_iface[0] || strcmp(ent->d_name, any_iface) < 0) {
+                snprintf(any_iface, sizeof(any_iface), "%.63s", ent->d_name);
             }
-            snprintf(st->net_str, sizeof(st->net_str), "ETH %.8s", ent->d_name);
         }
         closedir(d);
+    }
+    if (wifi_iface[0]) {
+        snprintf(active_iface, sizeof(active_iface), "%s", wifi_iface);
+        char ssid[48] = {0};
+        if (st->have_iwctl) {
+            char cmd[384];
+            snprintf(cmd, sizeof(cmd),
+                     "iwctl station '%s' show 2>/dev/null | sed -n 's/.*Connected network[[:space:]]*//p' | head -n1",
+                     wifi_iface);
+            read_cmd_line(cmd, ssid, sizeof(ssid));
+        }
+        if (ssid[0]) snprintf(st->net_str, sizeof(st->net_str), "WIFI %.14s", ssid);
+        else snprintf(st->net_str, sizeof(st->net_str), "WIFI");
+    } else if (phys_iface[0]) {
+        snprintf(active_iface, sizeof(active_iface), "%s", phys_iface);
+        snprintf(st->net_str, sizeof(st->net_str), "ETH %.8s", phys_iface);
+    } else if (any_iface[0]) {
+        snprintf(active_iface, sizeof(active_iface), "%s", any_iface);
+        snprintf(st->net_str, sizeof(st->net_str), "ETH %.8s", any_iface);
     }
     if (active_iface[0]) {
         char rxp[160], txp[160];
@@ -1186,7 +1217,7 @@ static void close_popup(struct bar_state *st) {
 static void fetch_audio_items(struct bar_state *st) {
     st->n_audio_items = 0;
     if (!st->have_wpctl) return;
-    FILE *p = popen("wpctl status 2>/dev/null", "r");
+    FILE *p = popen("LC_ALL=C wpctl status 2>/dev/null", "r");
     if (!p) return;
     bool in_audio = false;
     int sec = 0; /* 1=sinks, 2=sources */
@@ -1226,6 +1257,7 @@ static void fetch_audio_items(struct bar_state *st) {
 
 static void render_popup(struct bar_state *st) {
     if (st->pop_kind == POPUP_NONE || !st->pop_configured || st->pop_w <= 0 || st->pop_h <= 0) return;
+    if (st->pop_slot.busy) return;
     int stride = st->pop_w * 4;
     size_t sz = (size_t)stride * (size_t)st->pop_h;
     if (st->pop_slot.width != st->pop_w || st->pop_slot.height != st->pop_h || !st->pop_slot.buf) {
@@ -1385,14 +1417,29 @@ static void toggle_popup(struct bar_state *st, enum popup_kind kind) {
     st->pop_layer = zwlr_layer_shell_v1_get_layer_surface(
         st->layer_shell, st->pop_surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "cruorbar-popup");
     zwlr_layer_surface_v1_add_listener(st->pop_layer, &pop_listener, st);
-    uint32_t anchor = (st->theme.bar_pos == 1)
-        ? (ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT)
-        : (ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-    int mtop = (st->theme.bar_pos == 1) ? (desired_bar_thickness(&st->theme) + 6) : 0;
-    int mbot = (st->theme.bar_pos == 1) ? 0 : (desired_bar_thickness(&st->theme) + 6);
+    int thick = desired_bar_thickness(&st->theme) + 6;
+    uint32_t anchor;
+    int mtop = 0, mright = 0, mbot = 0, mleft = 0;
+    if (st->theme.bar_pos == 1) {
+        anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+        mtop = thick;
+        mright = 10;
+    } else if (st->theme.bar_pos == 2) {
+        anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
+        mleft = thick;
+        mbot = 10;
+    } else if (st->theme.bar_pos == 3) {
+        anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+        mright = thick;
+        mbot = 10;
+    } else {
+        anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+        mbot = thick;
+        mright = 10;
+    }
     zwlr_layer_surface_v1_set_anchor(st->pop_layer, anchor);
     zwlr_layer_surface_v1_set_size(st->pop_layer, (uint32_t)pw, (uint32_t)ph);
-    zwlr_layer_surface_v1_set_margin(st->pop_layer, mtop, 10, mbot, 0);
+    zwlr_layer_surface_v1_set_margin(st->pop_layer, mtop, mright, mbot, mleft);
     zwlr_layer_surface_v1_set_exclusive_zone(st->pop_layer, -1);
     wl_surface_commit(st->pop_surface);
 }
@@ -1638,7 +1685,10 @@ int main(void) {
     struct sigaction sa = {0};
     sa.sa_handler = on_sigusr1;
     sigaction(SIGUSR1, &sa, NULL);
-    signal(SIGCHLD, SIG_IGN);
+    struct sigaction sc = {0};
+    sc.sa_handler = on_sigchld;
+    sc.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+    sigaction(SIGCHLD, &sc, NULL);
 
     struct bar_state st = {0};
     st.ipc_fd = -1;
@@ -1694,6 +1744,14 @@ int main(void) {
     int wl_fd = wl_display_get_fd(st.display);
 
     while (1) {
+        if (g_chld) {
+            g_chld = 0;
+            int wstatus = 0;
+            pid_t cpid;
+            while ((cpid = waitpid(-1, &wstatus, WNOHANG)) > 0) {
+                if (st.sni) cruor_sni_on_child(st.sni, cpid, wstatus);
+            }
+        }
         if (g_reload) {
             g_reload = 0;
             cruor_theme_load(&st.theme);
@@ -1708,7 +1766,7 @@ int main(void) {
         if (st.need_redraw) render_bar(&st, false);
         wl_display_flush(st.display);
 
-        struct pollfd fds[4];
+        struct pollfd fds[5];
         int nfds = 0;
         int wl_idx = nfds++;
         fds[wl_idx] = (struct pollfd){.fd = wl_fd, .events = POLLIN};
@@ -1727,6 +1785,12 @@ int main(void) {
         if (sni_fd >= 0) {
             sni_idx = nfds++;
             fds[sni_idx] = (struct pollfd){.fd = sni_fd, .events = POLLIN};
+        }
+        int menu_idx = -1;
+        int menu_fd = cruor_sni_menu_fd(st.sni);
+        if (menu_fd >= 0) {
+            menu_idx = nfds++;
+            fds[menu_idx] = (struct pollfd){.fd = menu_fd, .events = POLLIN | POLLHUP | POLLERR};
         }
 
         int timeout = (st.osd_until_ms > 0) ? 250 : 2000;
@@ -1758,6 +1822,9 @@ int main(void) {
         }
         if (sni_idx >= 0 && (fds[sni_idx].revents & POLLIN)) {
             if (cruor_sni_dispatch(st.sni)) st.need_redraw = true;
+        }
+        if (menu_idx >= 0 && (fds[menu_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            cruor_sni_menu_dispatch(st.sni);
         }
         if (st.ipc_fd < 0) ipc_connect(&st, false);
     }

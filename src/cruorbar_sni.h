@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #define CRUOR_SNI_MAX_ITEMS 16
 #define CRUOR_SNI_ICON_SZ 16
@@ -23,6 +24,9 @@ struct cruor_sni;
 struct cruor_sni *cruor_sni_init(void);
 void cruor_sni_destroy(struct cruor_sni *sni);
 int cruor_sni_fd(struct cruor_sni *sni);
+int cruor_sni_menu_fd(struct cruor_sni *sni);
+void cruor_sni_menu_dispatch(struct cruor_sni *sni);
+void cruor_sni_on_child(struct cruor_sni *sni, pid_t pid, int status);
 bool cruor_sni_dispatch(struct cruor_sni *sni);
 int cruor_sni_count(struct cruor_sni *sni);
 unsigned cruor_sni_rev(struct cruor_sni *sni);

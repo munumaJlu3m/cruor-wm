@@ -1,6 +1,17 @@
 #!/bin/sh
 set -eu
 
+if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+    if [ ! -d "$XDG_RUNTIME_DIR" ]; then
+        if ! (mkdir -p "$XDG_RUNTIME_DIR" && chmod 0700 "$XDG_RUNTIME_DIR") 2>/dev/null; then
+            export XDG_RUNTIME_DIR="/tmp/cruor-runtime-$(id -u)"
+            mkdir -p "$XDG_RUNTIME_DIR"
+            chmod 0700 "$XDG_RUNTIME_DIR"
+        fi
+    fi
+fi
+
 if [ -z "${LANG:-}" ] || [ "$LANG" = "C" ]; then
     export LANG="C.UTF-8"
 fi

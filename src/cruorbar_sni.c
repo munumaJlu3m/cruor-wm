@@ -6,6 +6,9 @@
 
 #include <cairo/cairo.h>
 #include <dbus/dbus.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +22,18 @@
 #define ITEM_IFACE "org.kde.StatusNotifierItem"
 #define MENU_IFACE "com.canonical.dbusmenu"
 
+struct sni_req_ctx {
+    struct cruor_sni *sni;
+    DBusPendingCall *pc;
+    struct sni_req_ctx *prev;
+    struct sni_req_ctx *next;
+    char bus[128];
+    char path[128];
+    char menu_path[128];
+    int click_x;
+    int click_y;
+};
+
 struct cruor_sni {
     DBusConnection *conn;
     int fd;
@@ -26,16 +41,53 @@ struct cruor_sni {
     int n_items;
     unsigned rev;
     bool dirty;
+    struct sni_req_ctx *pending_head;
+    pid_t menu_pid;
+    int menu_fd;
+    char menu_out[256];
+    size_t menu_out_len;
+    bool menu_eof;
+    bool menu_exited;
+    int menu_status;
+    char menu_bus[128];
+    char menu_path[128];
 };
 
-struct sni_req_ctx {
-    struct cruor_sni *sni;
-    char bus[128];
-    char path[128];
-    char menu_path[128];
-    int click_x;
-    int click_y;
-};
+static void track_pending(struct cruor_sni *sni, struct sni_req_ctx *ctx, DBusPendingCall *pc) {
+    ctx->pc = pc;
+    ctx->prev = NULL;
+    ctx->next = sni->pending_head;
+    if (sni->pending_head) sni->pending_head->prev = ctx;
+    sni->pending_head = ctx;
+}
+
+static void untrack_pending(struct sni_req_ctx *ctx) {
+    if (!ctx || !ctx->sni) return;
+    if (ctx->prev) ctx->prev->next = ctx->next;
+    else if (ctx->sni->pending_head == ctx) ctx->sni->pending_head = ctx->next;
+    if (ctx->next) ctx->next->prev = ctx->prev;
+    ctx->prev = NULL;
+    ctx->next = NULL;
+    ctx->pc = NULL;
+}
+
+static void close_active_menu(struct cruor_sni *sni, bool kill_proc) {
+    if (sni->menu_fd >= 0) {
+        close(sni->menu_fd);
+        sni->menu_fd = -1;
+    }
+    if (sni->menu_pid > 0 && kill_proc && !sni->menu_exited) {
+        kill(sni->menu_pid, SIGTERM);
+    }
+    sni->menu_pid = -1;
+    sni->menu_out[0] = '\0';
+    sni->menu_out_len = 0;
+    sni->menu_eof = false;
+    sni->menu_exited = false;
+    sni->menu_status = 0;
+    sni->menu_bus[0] = '\0';
+    sni->menu_path[0] = '\0';
+}
 
 static void bump_dirty(struct cruor_sni *sni) {
     sni->rev++;
@@ -164,6 +216,7 @@ static void resolve_icon_name(struct cruor_sni_item *it) {
 static void on_props_reply(DBusPendingCall *pc, void *user_data) {
     struct sni_req_ctx *ctx = user_data;
     struct cruor_sni *sni = ctx->sni;
+    untrack_pending(ctx);
     DBusMessage *reply = dbus_pending_call_steal_reply(pc);
     dbus_pending_call_unref(pc);
     if (!reply) {
@@ -277,12 +330,14 @@ static void request_item_props_async(struct cruor_sni *sni, const struct cruor_s
     ctx->sni = sni;
     snprintf(ctx->bus, sizeof(ctx->bus), "%s", it->bus);
     snprintf(ctx->path, sizeof(ctx->path), "%s", it->path);
+    track_pending(sni, ctx, pc);
     dbus_pending_call_set_notify(pc, on_props_reply, ctx, NULL);
 }
 
 static void on_owner_reply(DBusPendingCall *pc, void *user_data) {
     struct sni_req_ctx *ctx = user_data;
     struct cruor_sni *sni = ctx->sni;
+    untrack_pending(ctx);
     DBusMessage *reply = dbus_pending_call_steal_reply(pc);
     dbus_pending_call_unref(pc);
     if (reply && dbus_message_get_type(reply) == DBUS_MESSAGE_TYPE_METHOD_RETURN) {
@@ -318,6 +373,7 @@ static void resolve_owner_async(struct cruor_sni *sni, const struct cruor_sni_it
     ctx->sni = sni;
     snprintf(ctx->bus, sizeof(ctx->bus), "%s", it->bus);
     snprintf(ctx->path, sizeof(ctx->path), "%s", it->path);
+    track_pending(sni, ctx, pc);
     dbus_pending_call_set_notify(pc, on_owner_reply, ctx, NULL);
 }
 
@@ -406,13 +462,14 @@ static void send_context_menu_fallback(struct cruor_sni *sni, const char *bus, c
     dbus_message_unref(msg);
 }
 
-static int run_fuzzel_menu(const char *ids_and_labels) {
+static void spawn_fuzzel_menu_async(struct cruor_sni *sni, const char *bus, const char *menu_path, const char *ids_and_labels) {
+    close_active_menu(sni, true);
     int in_pipe[2], out_pipe[2];
-    if (pipe(in_pipe) != 0) return -1;
+    if (pipe(in_pipe) != 0) return;
     if (pipe(out_pipe) != 0) {
         close(in_pipe[0]);
         close(in_pipe[1]);
-        return -1;
+        return;
     }
     pid_t pid = fork();
     if (pid == 0) {
@@ -428,26 +485,109 @@ static int run_fuzzel_menu(const char *ids_and_labels) {
     if (pid < 0) {
         close(in_pipe[1]);
         close(out_pipe[0]);
-        return -1;
+        return;
     }
     size_t len = strlen(ids_and_labels);
-    ssize_t w = write(in_pipe[1], ids_and_labels, len);
-    (void)w;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(in_pipe[1], ids_and_labels + off, len - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
     close(in_pipe[1]);
-    char buf[256] = {0};
-    ssize_t r = read(out_pipe[0], buf, sizeof(buf) - 1);
-    close(out_pipe[0]);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    if (r <= 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return -1;
-    int chosen_id = -1;
-    if (sscanf(buf, "%d:", &chosen_id) == 1) return chosen_id;
-    return -1;
+    int fl = fcntl(out_pipe[0], F_GETFL, 0);
+    if (fl >= 0) fcntl(out_pipe[0], F_SETFL, fl | O_NONBLOCK);
+    sni->menu_pid = pid;
+    sni->menu_fd = out_pipe[0];
+    sni->menu_out[0] = '\0';
+    sni->menu_out_len = 0;
+    sni->menu_eof = false;
+    sni->menu_exited = false;
+    sni->menu_status = 0;
+    snprintf(sni->menu_bus, sizeof(sni->menu_bus), "%s", bus);
+    snprintf(sni->menu_path, sizeof(sni->menu_path), "%s", menu_path);
+}
+
+static void finish_menu_if_ready(struct cruor_sni *sni) {
+    if (sni->menu_pid <= 0 || !sni->menu_eof || !sni->menu_exited) return;
+    if (sni->menu_out_len > 0 && WIFEXITED(sni->menu_status) && WEXITSTATUS(sni->menu_status) == 0) {
+        int chosen_id = -1;
+        if (sscanf(sni->menu_out, "%d:", &chosen_id) == 1 && chosen_id >= 0) {
+            send_menu_event(sni, sni->menu_bus, sni->menu_path, chosen_id);
+        }
+    }
+    close_active_menu(sni, false);
+}
+
+static void collect_menu_items(DBusMessageIter *node_st, int depth, char *buf, size_t cap, size_t *pos) {
+    if (depth > 6 || *pos >= cap - 128) return;
+    DBusMessageIter child_st = *node_st;
+    dbus_int32_t cid = 0;
+    dbus_bool_t enabled = TRUE;
+    dbus_bool_t visible = TRUE;
+    char lbl[96] = {0};
+    if (dbus_message_iter_get_arg_type(&child_st) == DBUS_TYPE_INT32) {
+        dbus_message_iter_get_basic(&child_st, &cid);
+        dbus_message_iter_next(&child_st);
+    }
+    if (dbus_message_iter_get_arg_type(&child_st) == DBUS_TYPE_ARRAY) {
+        DBusMessageIter props, entry, val;
+        dbus_message_iter_recurse(&child_st, &props);
+        while (dbus_message_iter_get_arg_type(&props) == DBUS_TYPE_DICT_ENTRY) {
+            dbus_message_iter_recurse(&props, &entry);
+            const char *pk = NULL;
+            if (dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_STRING) {
+                dbus_message_iter_get_basic(&entry, &pk);
+                dbus_message_iter_next(&entry);
+                if (pk && dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_VARIANT) {
+                    dbus_message_iter_recurse(&entry, &val);
+                    if (strcmp(pk, "label") == 0 && dbus_message_iter_get_arg_type(&val) == DBUS_TYPE_STRING) {
+                        const char *lv = NULL;
+                        dbus_message_iter_get_basic(&val, &lv);
+                        if (lv) {
+                            size_t li = 0;
+                            for (size_t k = 0; lv[k] && li < sizeof(lbl) - 1; k++) {
+                                if (lv[k] != '_') lbl[li++] = lv[k];
+                            }
+                            lbl[li] = '\0';
+                        }
+                    } else if (strcmp(pk, "enabled") == 0 && dbus_message_iter_get_arg_type(&val) == DBUS_TYPE_BOOLEAN) {
+                        dbus_message_iter_get_basic(&val, &enabled);
+                    } else if (strcmp(pk, "visible") == 0 && dbus_message_iter_get_arg_type(&val) == DBUS_TYPE_BOOLEAN) {
+                        dbus_message_iter_get_basic(&val, &visible);
+                    }
+                }
+            }
+            dbus_message_iter_next(&props);
+        }
+        dbus_message_iter_next(&child_st);
+    }
+    int child_depth = depth;
+    if (depth >= 0 && visible && enabled && lbl[0] && *pos < cap - 128) {
+        int written = snprintf(buf + *pos, cap - *pos, "%d: %*s%s\n", (int)cid, depth * 2, "", lbl);
+        if (written > 0 && (size_t)written < cap - *pos) *pos += (size_t)written;
+        child_depth = depth + 1;
+    } else if (depth < 0) {
+        child_depth = 0;
+    }
+    if (visible && enabled && dbus_message_iter_get_arg_type(&child_st) == DBUS_TYPE_ARRAY) {
+        DBusMessageIter children, child_var, sub_st;
+        dbus_message_iter_recurse(&child_st, &children);
+        while (dbus_message_iter_get_arg_type(&children) == DBUS_TYPE_VARIANT && *pos < cap - 128) {
+            dbus_message_iter_recurse(&children, &child_var);
+            if (dbus_message_iter_get_arg_type(&child_var) == DBUS_TYPE_STRUCT) {
+                dbus_message_iter_recurse(&child_var, &sub_st);
+                collect_menu_items(&sub_st, child_depth, buf, cap, pos);
+            }
+            dbus_message_iter_next(&children);
+        }
+    }
 }
 
 static void on_layout_reply(DBusPendingCall *pc, void *user_data) {
     struct sni_req_ctx *ctx = user_data;
     struct cruor_sni *sni = ctx->sni;
+    untrack_pending(ctx);
     DBusMessage *reply = dbus_pending_call_steal_reply(pc);
     dbus_pending_call_unref(pc);
     if (!reply || dbus_message_get_type(reply) != DBUS_MESSAGE_TYPE_METHOD_RETURN) {
@@ -457,75 +597,22 @@ static void on_layout_reply(DBusPendingCall *pc, void *user_data) {
         return;
     }
 
-    char menu_buf[4096] = {0};
+    char menu_buf[8192] = {0};
     size_t pos = 0;
-    DBusMessageIter iter, root_st, children, child_var, child_st, props, entry, val;
+    DBusMessageIter iter, root_st;
     if (dbus_message_iter_init(reply, &iter)) {
         if (dbus_message_iter_get_arg_type(&iter) == DBUS_TYPE_UINT32) {
             dbus_message_iter_next(&iter);
         }
         if (dbus_message_iter_get_arg_type(&iter) == DBUS_TYPE_STRUCT) {
             dbus_message_iter_recurse(&iter, &root_st);
-            dbus_message_iter_next(&root_st);
-            dbus_message_iter_next(&root_st);
-            if (dbus_message_iter_get_arg_type(&root_st) == DBUS_TYPE_ARRAY) {
-                dbus_message_iter_recurse(&root_st, &children);
-                while (dbus_message_iter_get_arg_type(&children) == DBUS_TYPE_VARIANT && pos < sizeof(menu_buf) - 128) {
-                    dbus_message_iter_recurse(&children, &child_var);
-                    if (dbus_message_iter_get_arg_type(&child_var) == DBUS_TYPE_STRUCT) {
-                        dbus_message_iter_recurse(&child_var, &child_st);
-                        dbus_int32_t cid = 0;
-                        dbus_bool_t enabled = TRUE;
-                        dbus_bool_t visible = TRUE;
-                        char lbl[96] = {0};
-                        if (dbus_message_iter_get_arg_type(&child_st) == DBUS_TYPE_INT32) {
-                            dbus_message_iter_get_basic(&child_st, &cid);
-                            dbus_message_iter_next(&child_st);
-                        }
-                        if (dbus_message_iter_get_arg_type(&child_st) == DBUS_TYPE_ARRAY) {
-                            dbus_message_iter_recurse(&child_st, &props);
-                            while (dbus_message_iter_get_arg_type(&props) == DBUS_TYPE_DICT_ENTRY) {
-                                dbus_message_iter_recurse(&props, &entry);
-                                const char *pk = NULL;
-                                if (dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_STRING) {
-                                    dbus_message_iter_get_basic(&entry, &pk);
-                                    dbus_message_iter_next(&entry);
-                                    if (pk && dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_VARIANT) {
-                                        dbus_message_iter_recurse(&entry, &val);
-                                        if (strcmp(pk, "label") == 0 && dbus_message_iter_get_arg_type(&val) == DBUS_TYPE_STRING) {
-                                            const char *lv = NULL;
-                                            dbus_message_iter_get_basic(&val, &lv);
-                                            if (lv) {
-                                                size_t li = 0;
-                                                for (size_t k = 0; lv[k] && li < sizeof(lbl) - 1; k++) {
-                                                    if (lv[k] != '_') lbl[li++] = lv[k];
-                                                }
-                                                lbl[li] = '\0';
-                                            }
-                                        } else if (strcmp(pk, "enabled") == 0 && dbus_message_iter_get_arg_type(&val) == DBUS_TYPE_BOOLEAN) {
-                                            dbus_message_iter_get_basic(&val, &enabled);
-                                        } else if (strcmp(pk, "visible") == 0 && dbus_message_iter_get_arg_type(&val) == DBUS_TYPE_BOOLEAN) {
-                                            dbus_message_iter_get_basic(&val, &visible);
-                                        }
-                                    }
-                                }
-                                dbus_message_iter_next(&props);
-                            }
-                        }
-                        if (visible && enabled && lbl[0]) {
-                            pos += (size_t)snprintf(menu_buf + pos, sizeof(menu_buf) - pos, "%d: %s\n", (int)cid, lbl);
-                        }
-                    }
-                    dbus_message_iter_next(&children);
-                }
-            }
+            collect_menu_items(&root_st, -1, menu_buf, sizeof(menu_buf), &pos);
         }
     }
     dbus_message_unref(reply);
 
     if (pos > 0) {
-        int chosen = run_fuzzel_menu(menu_buf);
-        if (chosen >= 0) send_menu_event(sni, ctx->bus, ctx->menu_path, chosen);
+        spawn_fuzzel_menu_async(sni, ctx->bus, ctx->menu_path, menu_buf);
     } else {
         send_context_menu_fallback(sni, ctx->bus, ctx->path, ctx->click_x, ctx->click_y);
     }
@@ -674,6 +761,8 @@ struct cruor_sni *cruor_sni_init(void) {
     }
     sni->conn = conn;
     sni->fd = -1;
+    sni->menu_fd = -1;
+    sni->menu_pid = -1;
     dbus_connection_get_unix_fd(conn, &sni->fd);
     dbus_connection_add_filter(conn, watcher_filter, sni, NULL);
     dbus_bus_add_match(conn, "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged'", NULL);
@@ -684,6 +773,17 @@ struct cruor_sni *cruor_sni_init(void) {
 
 void cruor_sni_destroy(struct cruor_sni *sni) {
     if (!sni) return;
+    close_active_menu(sni, true);
+    while (sni->pending_head) {
+        struct sni_req_ctx *ctx = sni->pending_head;
+        DBusPendingCall *pc = ctx->pc;
+        untrack_pending(ctx);
+        if (pc) {
+            dbus_pending_call_cancel(pc);
+            dbus_pending_call_unref(pc);
+        }
+        free(ctx);
+    }
     if (sni->conn) {
         dbus_connection_remove_filter(sni->conn, watcher_filter, sni);
         dbus_connection_unref(sni->conn);
@@ -693,6 +793,47 @@ void cruor_sni_destroy(struct cruor_sni *sni) {
 
 int cruor_sni_fd(struct cruor_sni *sni) {
     return sni ? sni->fd : -1;
+}
+
+int cruor_sni_menu_fd(struct cruor_sni *sni) {
+    return sni ? sni->menu_fd : -1;
+}
+
+void cruor_sni_menu_dispatch(struct cruor_sni *sni) {
+    if (!sni || sni->menu_fd < 0) return;
+    for (;;) {
+        char tmp[128];
+        ssize_t n = read(sni->menu_fd, tmp, sizeof(tmp));
+        if (n > 0) {
+            size_t space = sizeof(sni->menu_out) - 1 - sni->menu_out_len;
+            size_t cp = (size_t)n < space ? (size_t)n : space;
+            if (cp > 0) {
+                memcpy(sni->menu_out + sni->menu_out_len, tmp, cp);
+                sni->menu_out_len += cp;
+                sni->menu_out[sni->menu_out_len] = '\0';
+            }
+            continue;
+        }
+        if (n == 0) {
+            close(sni->menu_fd);
+            sni->menu_fd = -1;
+            sni->menu_eof = true;
+            break;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        close(sni->menu_fd);
+        sni->menu_fd = -1;
+        sni->menu_eof = true;
+        break;
+    }
+    finish_menu_if_ready(sni);
+}
+
+void cruor_sni_on_child(struct cruor_sni *sni, pid_t pid, int status) {
+    if (!sni || sni->menu_pid <= 0 || pid != sni->menu_pid) return;
+    sni->menu_exited = true;
+    sni->menu_status = status;
+    finish_menu_if_ready(sni);
 }
 
 bool cruor_sni_dispatch(struct cruor_sni *sni) {
@@ -724,7 +865,7 @@ void cruor_sni_activate(struct cruor_sni *sni, int idx, int x, int y, bool menu)
         DBusMessage *msg = dbus_message_new_method_call(it->bus, it->menu_path, MENU_IFACE, "GetLayout");
         if (msg) {
             dbus_int32_t parent_id = 0;
-            dbus_int32_t depth = 1;
+            dbus_int32_t depth = -1;
             const char *prop_arr[3] = {"label", "enabled", "visible"};
             const char **pp = prop_arr;
             dbus_message_append_args(msg,
@@ -743,6 +884,7 @@ void cruor_sni_activate(struct cruor_sni *sni, int idx, int x, int y, bool menu)
                     snprintf(ctx->menu_path, sizeof(ctx->menu_path), "%s", it->menu_path);
                     ctx->click_x = x;
                     ctx->click_y = y;
+                    track_pending(sni, ctx, pc);
                     dbus_pending_call_set_notify(pc, on_layout_reply, ctx, NULL);
                     dbus_connection_flush(sni->conn);
                     return;
@@ -772,6 +914,9 @@ void cruor_sni_activate(struct cruor_sni *sni, int idx, int x, int y, bool menu)
 struct cruor_sni *cruor_sni_init(void) { return NULL; }
 void cruor_sni_destroy(struct cruor_sni *sni) { (void)sni; }
 int cruor_sni_fd(struct cruor_sni *sni) { (void)sni; return -1; }
+int cruor_sni_menu_fd(struct cruor_sni *sni) { (void)sni; return -1; }
+void cruor_sni_menu_dispatch(struct cruor_sni *sni) { (void)sni; }
+void cruor_sni_on_child(struct cruor_sni *sni, pid_t pid, int status) { (void)sni; (void)pid; (void)status; }
 bool cruor_sni_dispatch(struct cruor_sni *sni) { (void)sni; return false; }
 int cruor_sni_count(struct cruor_sni *sni) { (void)sni; return 0; }
 unsigned cruor_sni_rev(struct cruor_sni *sni) { (void)sni; return 0; }

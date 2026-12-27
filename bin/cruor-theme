@@ -219,6 +219,16 @@ apply_theme() {
     cp -f "$src" "$WM_CFG/theme.conf"
     printf '%s\n' "$name" > "$WM_CFG/current"
 
+    c1="$accent"; c2="#6fa87a"; c3="#d4a05c"; c4="#6b8eb8"; c5="#a074a8"; c6="#5da8a0"
+    b1="#e06c75"; b2="#8ec499"; b3="#e5ba78"; b4="#8ab0dc"; b5="#c196ca"; b6="#7ec7bf"
+    case "$name" in
+        crimson-noir) c1="#c74357"; b1="#e06073"; c4="#7d8fb3"; b4="#9db0d4" ;;
+        forest-abyss) c2="#5ca874"; b2="#7ec895"; c6="#54a8a2"; b6="#74c8c2" ;;
+        midnight-slate) c4="#5e8ec9"; b4="#82b0e8"; c6="#5ca8c2"; b6="#82c8df" ;;
+        amber-ember) c3="#d99445"; b3="#f0b265"; c1="#cc5e45"; b1="#e67e66" ;;
+        plum-obsidian) c5="#b074c4"; b5="#ce96e0"; c1="#c45e88"; b1="#e082aa" ;;
+    esac
+
     cat > "$FOOT_CFG/foot.ini" <<EOF
 [main]
 font=DejaVu Sans Mono:size=10.5
@@ -228,14 +238,20 @@ pad=10x10
 background=$(hex_no_hash "$bg")
 foreground=$(hex_no_hash "$fg")
 regular0=$(hex_no_hash "$bar_bg")
-regular1=$(hex_no_hash "$accent")
-regular2=$(hex_no_hash "$border_active")
-regular3=$(hex_no_hash "$accent")
-regular4=$(hex_no_hash "$border_active")
-regular5=$(hex_no_hash "$accent")
-regular6=$(hex_no_hash "$fg")
+regular1=$(hex_no_hash "$c1")
+regular2=$(hex_no_hash "$c2")
+regular3=$(hex_no_hash "$c3")
+regular4=$(hex_no_hash "$c4")
+regular5=$(hex_no_hash "$c5")
+regular6=$(hex_no_hash "$c6")
 regular7=$(hex_no_hash "$fg")
 bright0=$(hex_no_hash "$fg_dim")
+bright1=$(hex_no_hash "$b1")
+bright2=$(hex_no_hash "$b2")
+bright3=$(hex_no_hash "$b3")
+bright4=$(hex_no_hash "$b4")
+bright5=$(hex_no_hash "$b5")
+bright6=$(hex_no_hash "$b6")
 bright7=$(hex_no_hash "$fg")
 EOF
 
@@ -317,11 +333,11 @@ EOF
     cat > "$WM_CFG/tty-palette.sh" <<EOF
 if [ "\${TERM:-}" = "linux" ]; then
     printf '\033]P0%s\033]P1%s\033]P2%s\033]P3%s\033]P4%s\033]P5%s\033]P6%s\033]P7%s' \
-        "$(hex_no_hash "$bg")" "$(hex_no_hash "$accent")" "$(hex_no_hash "$border_active")" "$(hex_no_hash "$accent")" \
-        "$(hex_no_hash "$border_active")" "$(hex_no_hash "$accent")" "$(hex_no_hash "$fg_dim")" "$(hex_no_hash "$fg")"
+        "$(hex_no_hash "$bg")" "$(hex_no_hash "$c1")" "$(hex_no_hash "$c2")" "$(hex_no_hash "$c3")" \
+        "$(hex_no_hash "$c4")" "$(hex_no_hash "$c5")" "$(hex_no_hash "$c6")" "$(hex_no_hash "$fg")"
     printf '\033]P8%s\033]P9%s\033]PA%s\033]PB%s\033]PC%s\033]PD%s\033]PE%s\033]PF%s' \
-        "$(hex_no_hash "$surface")" "$(hex_no_hash "$accent")" "$(hex_no_hash "$border_active")" "$(hex_no_hash "$accent")" \
-        "$(hex_no_hash "$border_active")" "$(hex_no_hash "$accent")" "$(hex_no_hash "$fg")" "$(hex_no_hash "$fg")"
+        "$(hex_no_hash "$surface")" "$(hex_no_hash "$b1")" "$(hex_no_hash "$b2")" "$(hex_no_hash "$b3")" \
+        "$(hex_no_hash "$b4")" "$(hex_no_hash "$b5")" "$(hex_no_hash "$b6")" "$(hex_no_hash "$fg")"
 fi
 EOF
 
@@ -429,6 +445,33 @@ EOF
     fi
     if pgrep -x labwc >/dev/null 2>&1; then
         labwc --reconfigure 2>/dev/null || true
+    fi
+    if [ "${apply_sys}" -eq 0 ] && command -v python3 >/dev/null 2>&1; then
+        python3 - "$bg" "$fg" "$bar_bg" "$c1" "$c2" "$c3" "$c4" "$c5" "$c6" "$fg_dim" "$b1" "$b2" "$b3" "$b4" "$b5" "$b6" <<'PY' >/dev/null 2>&1 || true
+import os, sys
+from pathlib import Path
+bg, fg, c0, c1, c2, c3, c4, c5, c6, c8, c9, c10, c11, c12, c13, c14 = sys.argv[1:17]
+palette = [c0, c1, c2, c3, c4, c5, c6, fg, c8, c9, c10, c11, c12, c13, c14, fg]
+seq = f"\x1b]10;{fg}\x07\x1b]11;{bg}\x07" + "".join(f"\x1b]4;{i};{col}\x07" for i, col in enumerate(palette))
+data = seq.encode("ascii")
+uid = os.getuid()
+pts_dir = Path("/dev/pts")
+if pts_dir.is_dir():
+    for p in pts_dir.iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            st = p.stat()
+            if st.st_uid != uid:
+                continue
+            fd = os.open(str(p), os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+            try:
+                os.write(fd, data)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+PY
     fi
 }
 

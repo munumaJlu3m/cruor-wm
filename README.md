@@ -4,7 +4,7 @@ Minimalist Wayland compositor (`cruorwm`), configurable layer-shell bar (`cruorb
 
 ## Version
 
-`v0.6.0`
+`v0.6.6`
 
 ## Highlights
 
@@ -18,9 +18,9 @@ Minimalist Wayland compositor (`cruorwm`), configurable layer-shell bar (`cruorb
   - Configurable placement (`bottom`, `top`, `left`, `right`), modules (`tray`, `gpu`, `net`, `bt`, `dnd`, `vol`, `kb`, `bat`, `temp`, `cpu`, `ram`, `clock`, `mpris`), and OSD overlay.
   - Interactive popups: click **clock** for a themed monthly calendar; click **vol** for a 1-click PipeWire sink/source switcher (right-click toggles mute, scroll adjusts volume).
   - Live RX/TX throughput in `net`, `CAPS` highlight in `kb`, accent pill when discrete GPU is active (`GPU:ON`).
-  - Async `StatusNotifierItem` tray with `DBusMenu` (`GetLayout` -> `fuzzel --dmenu`) and `IconName` lookup.
+  - Async `StatusNotifierItem` tray with recursive `DBusMenu` (`GetLayout` -> non-blocking `fuzzel --dmenu`) and `IconName` lookup.
 - **Wallpaper CLI (`cruor-wallpaper` / `wallpaper`)**
-  - Converts JPEG (`djpeg` from `libjpeg-turbo`), WebP/AVIF (via `PIL`/`magick`/`ffmpeg` if installed), caches scaled PNGs, supports `--mode`, `--output`, `--random`, `--pick`, `--blur` (for `swaylock`), `--theme` (extracts dominant palette into a `cruor-theme`), and `--clear`.
+  - Converts JPEG (`djpeg` from `libjpeg-turbo`), PPM, and WebP/AVIF/BMP (when `PIL`/`magick`/`ffmpeg` is installed), caches scaled PNGs persistently under `~/.local/share/cruor-wm/wallpapers`, supports `--mode`, `--output`, `--random`, `--pick`, `--blur` (for `swaylock`), `--theme` (extracts dominant palette into a `cruor-theme`), and `--clear`.
 - **Settings Panel (`cruor-settings`)**
   - Floating `curses` TUI for theme, wallpaper, bar position, keyboard layout, monitor inspection (`wlr-randr`), and shortcut cheat-sheet.
 - **Theme Engine (`cruor-theme`)**

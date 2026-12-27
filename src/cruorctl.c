@@ -65,13 +65,27 @@ int main(int argc, char *argv[]) {
         }
     } else if (strcmp(argv[1], "outputs") == 0 || strcmp(argv[1], "clients") == 0 || strcmp(argv[1], "state") == 0) {
         struct pollfd pfd = {.fd = fd, .events = POLLIN};
-        while (poll(&pfd, 1, 250) > 0) {
-            char buf[2048];
-            ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        char acc[4096];
+        size_t len = 0;
+        while (poll(&pfd, 1, 500) > 0 && len < sizeof(acc) - 1) {
+            ssize_t n = read(fd, acc + len, sizeof(acc) - 1 - len);
             if (n <= 0) break;
-            buf[n] = '\0';
-            fputs(buf, stdout);
-            if (memchr(buf, '\n', (size_t)n)) break;
+            len += (size_t)n;
+            acc[len] = '\0';
+            char *start = acc;
+            char *nl;
+            while ((nl = strchr(start, '\n')) != NULL) {
+                *nl = '\0';
+                if (start[0] == '{' || start[0] == '[') {
+                    puts(start);
+                    close(fd);
+                    return 0;
+                }
+                start = nl + 1;
+            }
+            size_t rem = strlen(start);
+            memmove(acc, start, rem);
+            len = rem;
         }
     }
 
