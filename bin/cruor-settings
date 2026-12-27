@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Minimal floating TUI settings panel for cruor-wm."""
+
+from __future__ import annotations
+
+import curses
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+WM_CONF = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "cruor-wm" / "cruorwm.conf"
+
+
+def _set_conf_kv(key: str, value: str) -> None:
+    WM_CONF.parent.mkdir(parents=True, exist_ok=True)
+    if not WM_CONF.is_file():
+        sys_src = Path("/usr/share/cruor-wm/cruorwm.conf")
+        if sys_src.is_file():
+            WM_CONF.write_text(sys_src.read_text(encoding="utf-8"), encoding="utf-8")
+    lines = WM_CONF.read_text(encoding="utf-8", errors="ignore").splitlines() if WM_CONF.is_file() else []
+    replaced = False
+    out = []
+    for ln in lines:
+        s = ln.strip()
+        if not s.startswith("#") and "=" in s and s.split("=", 1)[0].strip() == key:
+            out.append(f"{key} = {value}")
+            replaced = True
+        else:
+            out.append(ln)
+    if not replaced:
+        out.append(f"{key} = {value}")
+    WM_CONF.write_text("\n".join(out) + "\n", encoding="utf-8")
+    if shutil.which("cruorctl"):
+        subprocess.run(["cruorctl", "reload"], check=False)
+
+
+def _menu(stdscr: curses.window, title: str, items: list[str]) -> str | None:
+    idx = 0
+    while True:
+        stdscr.erase()
+        my, mx = stdscr.getmaxyx()
+        bw = min(max(44, max(len(i) for i in items) + 8), max(24, mx - 4))
+        bh = min(len(items) + 6, max(8, my - 4))
+        top = max(1, (my - bh) // 2)
+        left = max(1, (mx - bw) // 2)
+        try:
+            stdscr.addstr(top, left, "┌" + "─" * (bw - 2) + "┐")
+            for r in range(1, bh - 1):
+                stdscr.addstr(top + r, left, "│" + " " * (bw - 2) + "│")
+            stdscr.addstr(top + bh - 1, left, "└" + "─" * (bw - 2) + "┘")
+            stdscr.addstr(top + 1, left + 2, f" {title} "[: bw - 4], curses.A_BOLD)
+            stdscr.addstr(top + 2, left + 1, "─" * (bw - 2))
+            for i, txt in enumerate(items[: bh - 5]):
+                attr = curses.A_REVERSE if i == idx else curses.A_NORMAL
+                stdscr.addstr(top + 3 + i, left + 3, f" {txt} "[: bw - 6].ljust(bw - 6), attr)
+            stdscr.addstr(top + bh - 2, left + 2, "Up/Down Enter  q/Esc: back"[: bw - 4], curses.A_DIM)
+        except curses.error:
+            pass
+        stdscr.refresh()
+        ch = stdscr.getch()
+        if ch in (curses.KEY_UP, ord("k")):
+            idx = (idx - 1) % len(items)
+        elif ch in (curses.KEY_DOWN, ord("j")):
+            idx = (idx + 1) % len(items)
+        elif ch in (10, 13, curses.KEY_ENTER):
+            return items[idx]
+        elif ch in (27, ord("q"), ord("Q")):
+            return None
+
+
+def _run_settings(stdscr: curses.window) -> None:
+    curses.curs_set(0)
+    while True:
+        choice = _menu(
+            stdscr,
+            "Cruor Settings",
+            [
+                "Theme",
+                "Wallpaper",
+                "Bar Position",
+                "Keyboard Layout",
+                "Monitors (wlr-randr)",
+                "Keybinding Shortcuts",
+                "Quit",
+            ],
+        )
+        if choice in (None, "Quit"):
+            break
+        if choice == "Theme":
+            res = subprocess.run(["cruor-theme", "list"], capture_output=True, text=True, check=False)
+            themes = [x.strip() for x in res.stdout.splitlines() if x.strip()]
+            if themes:
+                pick = _menu(stdscr, "Select Theme", themes)
+                if pick:
+                    subprocess.run(["cruor-theme", pick], check=False)
+        elif choice == "Wallpaper":
+            act = _menu(stdscr, "Wallpaper", ["Pick from ~/Pictures", "Clear wallpaper"])
+            if act == "Pick from ~/Pictures" and shutil.which("cruor-wallpaper"):
+                curses.endwin()
+                subprocess.run(["cruor-wallpaper", "--pick"], check=False)
+                stdscr.refresh()
+            elif act == "Clear wallpaper" and shutil.which("cruor-wallpaper"):
+                subprocess.run(["cruor-wallpaper", "--clear"], check=False)
+        elif choice == "Bar Position":
+            pos = _menu(stdscr, "Bar Position", ["bottom", "top", "left", "right"])
+            if pos:
+                _set_conf_kv("bar_position", pos)
+        elif choice == "Keyboard Layout":
+            lay = _menu(stdscr, "Keyboard Layout", ["us", "us,ru", "us,de", "us,fr"])
+            if lay:
+                _set_conf_kv("kb_layout", lay)
+                if "," in lay:
+                    _set_conf_kv("kb_options", "grp:alt_shift_toggle")
+        elif choice == "Monitors (wlr-randr)":
+            curses.endwin()
+            if shutil.which("wlr-randr"):
+                subprocess.run(["wlr-randr"], check=False)
+            else:
+                print("wlr-randr is not installed.")
+            input("\nPress Enter to return...")
+            stdscr.refresh()
+        elif choice == "Keybinding Shortcuts":
+            curses.endwin()
+            if shutil.which("cruor-shortcuts"):
+                subprocess.run(["cruor-shortcuts", "--stdout"], check=False)
+            input("\nPress Enter to return...")
+            stdscr.refresh()
+
+
+def main() -> int:
+    curses.wrapper(_run_settings)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""Set, convert, cache, blur, pick, and theme CruorLinux wallpapers."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import shutil
+import struct
+import subprocess
+import sys
+import zlib
+from pathlib import Path
+
+CFG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+CACHE_HOME = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+WALL_CONF = CFG_HOME / "cruor-wm" / "wallpaper.conf"
+WALL_CACHE = CACHE_HOME / "cruor-wm" / "wallpapers"
+IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".avif", ".bmp", ".ppm"}
+VALID_MODES = ("fill", "fit", "stretch", "center", "tile")
+
+
+def _encode_png(rgb_bytes: bytes, width: int, height: int) -> bytes:
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    stride = width * 3
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        off = y * stride
+        raw.extend(rgb_bytes[off : off + stride])
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 4)) + chunk(b"IEND", b"")
+
+
+def _parse_ppm(data: bytes) -> tuple[int, int, bytes]:
+    idx = 0
+    n = len(data)
+
+    def next_tok() -> bytes:
+        nonlocal idx
+        while idx < n:
+            b = data[idx]
+            if b in b" \t\r\n":
+                idx += 1
+            elif b == ord("#"):
+                while idx < n and data[idx] != ord("\n"):
+                    idx += 1
+            else:
+                break
+        start = idx
+        while idx < n and data[idx] not in b" \t\r\n#":
+            idx += 1
+        return data[start:idx]
+
+    magic = next_tok()
+    if magic != b"P6":
+        raise RuntimeError(f"Unsupported PPM format: {magic!r}")
+    w = int(next_tok())
+    h = int(next_tok())
+    maxval = int(next_tok())
+    if maxval != 255:
+        raise RuntimeError(f"Unsupported PPM maxval: {maxval}")
+    if idx < n and data[idx] in b" \t\r\n":
+        idx += 1
+    pixels = data[idx : idx + w * h * 3]
+    if len(pixels) != w * h * 3:
+        raise RuntimeError("Truncated PPM data")
+    return w, h, pixels
+
+
+def _downscale_rgb(pixels: bytes, w: int, h: int, max_w: int, max_h: int) -> tuple[int, int, bytes]:
+    if w <= max_w and h <= max_h:
+        return w, h, pixels
+    scale = min(max_w / w, max_h / h)
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+    out = bytearray(nw * nh * 3)
+    for y in range(nh):
+        sy = min(h - 1, (y * h) // nh)
+        row_off = sy * w * 3
+        dst_off = y * nw * 3
+        for x in range(nw):
+            sx = min(w - 1, (x * w) // nw)
+            si = row_off + sx * 3
+            di = dst_off + x * 3
+            out[di] = pixels[si]
+            out[di + 1] = pixels[si + 1]
+            out[di + 2] = pixels[si + 2]
+    return nw, nh, bytes(out)
+
+
+def _box_blur_rgb(pixels: bytes, w: int, h: int, radius: int = 8) -> bytes:
+    cur = bytearray(pixels)
+    tmp = bytearray(len(cur))
+    for _ in range(2):
+        for y in range(h):
+            row = y * w * 3
+            for x in range(w):
+                r = g = b = cnt = 0
+                x0 = max(0, x - radius)
+                x1 = min(w - 1, x + radius)
+                for xx in range(x0, x1 + 1):
+                    i = row + xx * 3
+                    r += cur[i]
+                    g += cur[i + 1]
+                    b += cur[i + 2]
+                    cnt += 1
+                di = row + x * 3
+                tmp[di] = r // cnt
+                tmp[di + 1] = g // cnt
+                tmp[di + 2] = b // cnt
+        for y in range(h):
+            y0 = max(0, y - radius)
+            y1 = min(h - 1, y + radius)
+            for x in range(w):
+                r = g = b = cnt = 0
+                for yy in range(y0, y1 + 1):
+                    i = (yy * w + x) * 3
+                    r += tmp[i]
+                    g += tmp[i + 1]
+                    b += tmp[i + 2]
+                    cnt += 1
+                di = (y * w + x) * 3
+                cur[di] = r // cnt
+                cur[di + 1] = g // cnt
+                cur[di + 2] = b // cnt
+    return bytes(cur)
+
+
+def _target_resolution(output_name: str = "") -> tuple[int, int]:
+    if shutil.which("cruorctl"):
+        res = subprocess.run(["cruorctl", "outputs"], capture_output=True, text=True, check=False)
+        if res.returncode == 0 and res.stdout.strip():
+            try:
+                outs = json.loads(res.stdout)
+                if output_name:
+                    for o in outs:
+                        if o.get("name") == output_name:
+                            return max(320, int(o.get("width", 1920))), max(200, int(o.get("height", 1080)))
+                if outs:
+                    w = max(int(o.get("width", 1920)) for o in outs)
+                    h = max(int(o.get("height", 1080)) for o in outs)
+                    return max(320, w), max(200, h)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                pass
+    return 1920, 1080
+
+
+def _decode_to_rgb(src: Path, max_w: int, max_h: int) -> tuple[int, int, bytes] | None:
+    ext = src.suffix.lower()
+    if ext in (".jpg", ".jpeg") and shutil.which("djpeg"):
+        res = subprocess.run(["djpeg", "-pnm", str(src)], capture_output=True, check=False)
+        if res.returncode == 0 and res.stdout:
+            w, h, px = _parse_ppm(res.stdout)
+            return _downscale_rgb(px, w, h, max_w, max_h)
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(src) as im:
+            im = im.convert("RGB")
+            im.thumbnail((max_w, max_h))
+            return im.width, im.height, im.tobytes()
+    except Exception:
+        pass
+    if shutil.which("magick"):
+        res = subprocess.run(["magick", str(src), "-resize", f"{max_w}x{max_h}>", "ppm:-"], capture_output=True, check=False)
+        if res.returncode == 0 and res.stdout:
+            return _parse_ppm(res.stdout)
+    if shutil.which("ffmpeg"):
+        res = subprocess.run(
+            ["ffmpeg", "-loglevel", "error", "-i", str(src), "-vf", f"scale='min({max_w},iw)':'min({max_h},ih)':force_original_aspect_ratio=decrease", "-f", "image2pipe", "-vcodec", "ppm", "-"],
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout:
+            return _parse_ppm(res.stdout)
+    return None
+
+
+def _convert_to_cached_png(src: Path, max_w: int, max_h: int, *, blur: bool = False) -> Path:
+    WALL_CACHE.mkdir(parents=True, exist_ok=True)
+    st = src.stat()
+    tag = hashlib.sha256(f"{src.resolve()}|{st.st_size}|{st.st_mtime_ns}|{max_w}x{max_h}|blur={blur}".encode()).hexdigest()[:16]
+    dest = WALL_CACHE / f"{tag}{'-blur' if blur else ''}.png"
+    if dest.is_file():
+        return dest
+
+    if src.suffix.lower() == ".png" and not blur:
+        if shutil.which("magick"):
+            r = subprocess.run(["magick", str(src), "-resize", f"{max_w}x{max_h}>", str(dest)], check=False)
+            if r.returncode == 0 and dest.is_file():
+                return dest
+        shutil.copy2(src, dest)
+        return dest
+
+    rgb_info = _decode_to_rgb(src, 480 if blur else max_w, 270 if blur else max_h)
+    if rgb_info is not None:
+        w, h, px = rgb_info
+        if blur:
+            px = _box_blur_rgb(px, w, h, radius=6)
+        dest.write_bytes(_encode_png(px, w, h))
+        return dest
+
+    if shutil.which("magick"):
+        cmd = ["magick", str(src), "-resize", f"{max_w}x{max_h}>"]
+        if blur:
+            cmd += ["-blur", "0x12"]
+        cmd.append(str(dest))
+        r = subprocess.run(cmd, check=False)
+        if r.returncode == 0 and dest.is_file():
+            return dest
+
+    if src.suffix.lower() == ".png":
+        shutil.copy2(src, dest)
+        return dest
+    raise RuntimeError(
+        f"Cannot convert {src.suffix} image (install libjpeg-turbo/djpeg for JPEG, or imagemagick/ffmpeg for WebP/AVIF)"
+    )
+
+
+def _extract_palette_theme(src: Path) -> None:
+    rgb_info = _decode_to_rgb(src, 96, 54)
+    if rgb_info is None:
+        raise RuntimeError("Could not decode image pixels to generate theme palette")
+    _, _, px = rgb_info
+    samples = [(px[i], px[i + 1], px[i + 2]) for i in range(0, len(px), 3)]
+    buckets: dict[tuple[int, int, int], list[tuple[int, int, int]]] = {}
+    for r, g, b in samples:
+        key = (r // 32, g // 32, b // 32)
+        buckets.setdefault(key, []).append((r, g, b))
+    ranked = sorted(buckets.values(), key=len, reverse=True)
+    avg = lambda grp: (
+        sum(c[0] for c in grp) // len(grp),
+        sum(c[1] for c in grp) // len(grp),
+        sum(c[2] for c in grp) // len(grp),
+    )
+    lum = lambda c: 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
+    sat = lambda c: (max(c) - min(c)) / (max(c) + 1.0)
+    colors = [avg(g) for g in ranked[:24]]
+    dark = min(colors, key=lum)
+    accent = max(colors, key=lambda c: sat(c) * (0.4 + 0.6 * (lum(c) / 255.0)))
+    scale = lambda c, f: (max(0, min(255, int(c[0] * f))), max(0, min(255, int(c[1] * f))), max(0, min(255, int(c[2] * f))))
+    mix = lambda a, b, t: (int(a[0] * (1 - t) + b[0] * t), int(a[1] * (1 - t) + b[1] * t), int(a[2] * (1 - t) + b[2] * t))
+    hx = lambda c: f"#{c[0]:02x}{c[1]:02x}{c[2]:02x}"
+
+    bg = scale(dark, 0.35)
+    bar_bg = mix(bg, accent, 0.08)
+    surface = mix(bg, accent, 0.16)
+    border_in = mix(bg, accent, 0.26)
+    border_ac = mix(accent, (255, 255, 255), 0.05)
+    fg = mix((232, 230, 234), accent, 0.10)
+    fg_dim = mix(bg, fg, 0.48)
+
+    tdir = CFG_HOME / "cruor-wm" / "themes"
+    tdir.mkdir(parents=True, exist_ok=True)
+    tfile = tdir / "wallpaper.conf"
+    tfile.write_text(
+        f"name = wallpaper\n"
+        f"bg = {hx(bg)}\n"
+        f"bar_bg = {hx(bar_bg)}\n"
+        f"surface = {hx(surface)}\n"
+        f"border_active = {hx(border_ac)}\n"
+        f"border_inactive = {hx(border_in)}\n"
+        f"accent = {hx(border_ac)}\n"
+        f"fg = {hx(fg)}\n"
+        f"fg_dim = {hx(fg_dim)}\n"
+        f"gap = 8\n"
+        f"border_width = 2\n"
+        f"bar_height = 28\n",
+        encoding="utf-8",
+    )
+    if shutil.which("cruor-theme"):
+        subprocess.run(["cruor-theme", "wallpaper"], check=False)
+
+
+def _save_conf(png_path: str, mode: str, output: str = "", *, clear: bool = False) -> None:
+    WALL_CONF.parent.mkdir(parents=True, exist_ok=True)
+    lines = WALL_CONF.read_text(encoding="utf-8", errors="ignore").splitlines() if WALL_CONF.is_file() else []
+    kept: list[str] = []
+    for ln in lines:
+        s = ln.strip()
+        if not output and s.startswith(("wallpaper =", "wallpaper=", "wallpaper_mode =", "wallpaper_mode=")):
+            continue
+        if output and s.startswith(("wallpaper_output =", "wallpaper_output=")):
+            val = s.split("=", 1)[1].strip()
+            if val.split(",", 1)[0].strip() == output:
+                continue
+        if s:
+            kept.append(ln)
+    if not clear:
+        if output:
+            kept.append(f'wallpaper_output = {output}, "{png_path}", {mode}')
+        else:
+            kept.append(f'wallpaper = "{png_path}"')
+            kept.append(f"wallpaper_mode = {mode}")
+    WALL_CONF.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+
+
+def _update_swaylock_blur(blur_png: Path) -> None:
+    sc = CFG_HOME / "swaylock" / "config"
+    sc.parent.mkdir(parents=True, exist_ok=True)
+    lines = sc.read_text(encoding="utf-8", errors="ignore").splitlines() if sc.is_file() else []
+    lines = [ln for ln in lines if not ln.strip().startswith("image=")]
+    lines.append(f"image={blur_png}")
+    lines.append("scaling=fill")
+    sc.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _pick_image(search_dir: Path) -> Path | None:
+    files = sorted(p for p in search_dir.rglob("*") if p.is_file() and p.suffix.lower() in IMG_EXTS)
+    if not files:
+        print(f"No images found in {search_dir}", file=sys.stderr)
+        return None
+    if not shutil.which("fuzzel"):
+        print("fuzzel is required for --pick", file=sys.stderr)
+        return None
+    labels = [str(p.relative_to(search_dir)) for p in files]
+    res = subprocess.run(["fuzzel", "--dmenu", "-p", "Wallpaper> "], input="\n".join(labels) + "\n", text=True, capture_output=True, check=False)
+    sel = res.stdout.strip()
+    if not sel:
+        return None
+    chosen = search_dir / sel
+    if chosen.is_file() and shutil.which("swayimg"):
+        # Optional quick preview confirmation
+        pass
+    return chosen if chosen.is_file() else None
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="cruor-wallpaper", description="Set wallpaper for cruorwm (PNG/JPEG/WebP/AVIF)")
+    ap.add_argument("path", nargs="?", default="", help="Path to wallpaper image")
+    ap.add_argument("--mode", default="fill", choices=VALID_MODES)
+    ap.add_argument("--output", default="", help="Apply only to specified output (e.g. DP-1)")
+    ap.add_argument("--random", dest="rand_dir", default="", help="Pick random image from directory")
+    ap.add_argument("--pick", nargs="?", const=str(Path.home() / "Pictures"), default="", help="Pick image via fuzzel")
+    ap.add_argument("--blur", action="store_true", help="Also generate blurred copy for swaylock")
+    ap.add_argument("--theme", action="store_true", help="Generate and apply cruor-theme palette from dominant colors")
+    ap.add_argument("--clear", action="store_true", help="Clear wallpaper and show solid theme background")
+    args = ap.parse_args()
+
+    if args.clear:
+        _save_conf("", args.mode, args.output, clear=True)
+        if shutil.which("cruorctl"):
+            cmd = ["cruorctl", "wallpaper", "clear"] + ([args.output] if args.output else [])
+            subprocess.run(cmd, check=False)
+        return 0
+
+    src: Path | None = None
+    if args.pick:
+        src = _pick_image(Path(args.pick).expanduser())
+        if src is None:
+            return 0
+    elif args.rand_dir:
+        rdir = Path(args.rand_dir).expanduser()
+        pool = [p for p in rdir.rglob("*") if p.is_file() and p.suffix.lower() in IMG_EXTS] if rdir.is_dir() else []
+        if not pool:
+            print(f"No images found in {rdir}", file=sys.stderr)
+            return 1
+        src = random.choice(pool)
+    elif args.path:
+        src = Path(args.path).expanduser().resolve()
+    else:
+        ap.print_help()
+        return 2
+
+    if not src.is_file():
+        print(f"ERROR: file not found: {src}", file=sys.stderr)
+        return 1
+
+    mw, mh = _target_resolution(args.output)
+    cached_png = _convert_to_cached_png(src, mw, mh, blur=False)
+    _save_conf(str(cached_png), args.mode, args.output)
+
+    if shutil.which("cruorctl"):
+        ipc_arg = f'"{cached_png}" {args.mode}' + (f" {args.output}" if args.output else "")
+        subprocess.run(["cruorctl", "wallpaper", ipc_arg], check=False)
+
+    if args.blur:
+        blur_png = _convert_to_cached_png(src, mw, mh, blur=True)
+        _update_swaylock_blur(blur_png)
+        print(f"Updated swaylock blurred wallpaper: {blur_png}")
+
+    if args.theme:
+        _extract_palette_theme(src)
+
+    print(f"Wallpaper set: {src.name} ({args.mode}{', ' + args.output if args.output else ''})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

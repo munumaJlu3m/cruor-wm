@@ -142,6 +142,14 @@ struct cruor_output {
     struct wlr_ext_workspace_group_handle_v1 *ws_group;
     struct wlr_ext_workspace_handle_v1 *ws_handles[NUM_WORKSPACES];
 
+    struct wlr_buffer *wall_buf;
+    int wall_w, wall_h;
+    char wall_path[256];
+    char wall_mode[16];
+    struct timespec wall_mtime;
+    off_t wall_size;
+    ino_t wall_ino;
+
     struct wl_listener frame;
     struct wl_listener request_state;
     struct wl_listener destroy;
@@ -248,6 +256,13 @@ struct cruor_text_input {
     struct wl_listener destroy;
 };
 
+struct cruor_idle_inhibitor {
+    struct wl_list link;
+    struct cruor_server *server;
+    struct wlr_idle_inhibitor_v1 *inhibitor;
+    struct wl_listener destroy;
+};
+
 struct cruor_keyboard {
     struct wl_list link;
     struct cruor_server *server;
@@ -279,8 +294,10 @@ struct cruor_server {
     struct wlr_buffer *wallpaper_buf;
     int wallpaper_w, wallpaper_h;
     char wallpaper_path[256];
-    time_t wallpaper_mtime;
+    char wallpaper_mode[16];
+    struct timespec wallpaper_mtime;
     off_t wallpaper_size;
+    ino_t wallpaper_ino;
 
     struct wlr_xdg_shell *xdg_shell;
     struct wl_listener new_xdg_toplevel;
@@ -336,6 +353,10 @@ struct cruor_server {
     bool lock_sent;
 
     struct wlr_idle_notifier_v1 *idle_notifier;
+    struct wlr_idle_inhibit_manager_v1 *idle_inhibit_mgr;
+    struct wl_listener new_idle_inhibitor;
+    struct wl_list idle_inhibitors;
+    struct wlr_tearing_control_manager_v1 *tearing_mgr;
     struct wlr_relative_pointer_manager_v1 *rel_ptr_mgr;
     struct wlr_pointer_constraints_v1 *ptr_constraints;
     struct wlr_pointer_constraint_v1 *active_constraint;
@@ -412,6 +433,8 @@ static void sync_ext_workspaces(struct cruor_output *out);
 static void deactivate_constraint(struct cruor_server *server);
 static void maybe_activate_constraint(struct cruor_server *server);
 static void update_ime_focus(struct cruor_server *server, struct wlr_surface *surface);
+static void update_idle_inhibitors(struct cruor_server *server);
+static struct cruor_view *find_view_by_surface(struct cruor_server *server, struct wlr_surface *surface);
 
 static int64_t now_mono_ms(void) {
     struct timespec ts;
@@ -464,7 +487,7 @@ static struct wlr_buffer *load_wallpaper_png(const char *path, int *out_w, int *
     }
     int w = cairo_image_surface_get_width(raw);
     int h = cairo_image_surface_get_height(raw);
-    if (w <= 0 || h <= 0) {
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) {
         cairo_surface_destroy(raw);
         return NULL;
     }
@@ -495,6 +518,65 @@ static struct wlr_buffer *load_wallpaper_png(const char *path, int *out_w, int *
     return &cb->base;
 }
 
+static struct wlr_buffer *render_tiled_wallpaper(const char *path, int out_w, int out_h) {
+    if (!path || !*path || out_w <= 0 || out_h <= 0 || out_w > 8192 || out_h > 8192) return NULL;
+    cairo_surface_t *raw = cairo_image_surface_create_from_png(path);
+    if (!raw || cairo_surface_status(raw) != CAIRO_STATUS_SUCCESS) {
+        if (raw) cairo_surface_destroy(raw);
+        return NULL;
+    }
+    int w = cairo_image_surface_get_width(raw);
+    int h = cairo_image_surface_get_height(raw);
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) {
+        cairo_surface_destroy(raw);
+        return NULL;
+    }
+    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, out_w, out_h);
+    if (!surf || cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+        if (surf) cairo_surface_destroy(surf);
+        cairo_surface_destroy(raw);
+        return NULL;
+    }
+    cairo_t *cr = cairo_create(surf);
+    cairo_pattern_t *pat = cairo_pattern_create_for_surface(raw);
+    cairo_pattern_set_extend(pat, CAIRO_EXTEND_REPEAT);
+    cairo_set_source(cr, pat);
+    cairo_paint(cr);
+    cairo_pattern_destroy(pat);
+    cairo_destroy(cr);
+    cairo_surface_destroy(raw);
+    cairo_surface_flush(surf);
+
+    struct cruor_cairo_buf *cb = calloc(1, sizeof(*cb));
+    if (!cb) {
+        cairo_surface_destroy(surf);
+        return NULL;
+    }
+    cb->surf = surf;
+    cb->data = cairo_image_surface_get_data(surf);
+    cb->stride = (size_t)cairo_image_surface_get_stride(surf);
+    wlr_buffer_init(&cb->base, &cairo_buf_impl, out_w, out_h);
+    return &cb->base;
+}
+
+static bool same_stat(const struct timespec *a, off_t sa, ino_t ia,
+                      const struct timespec *b, off_t sb, ino_t ib) {
+    return a->tv_sec == b->tv_sec && a->tv_nsec == b->tv_nsec && sa == sb && ia == ib;
+}
+
+static void resolve_output_wallpaper(struct cruor_output *out, const char **out_path, const char **out_mode) {
+    struct cruor_server *server = out->server;
+    for (int i = 0; i < server->theme.n_wall_outputs; i++) {
+        if (strcmp(server->theme.wall_outputs[i].output, out->wlr_output->name) == 0) {
+            *out_path = server->theme.wall_outputs[i].path;
+            *out_mode = server->theme.wall_outputs[i].mode[0] ? server->theme.wall_outputs[i].mode : "fill";
+            return;
+        }
+    }
+    *out_path = server->theme.wallpaper;
+    *out_mode = server->theme.wallpaper_mode[0] ? server->theme.wallpaper_mode : "fill";
+}
+
 static void apply_wallpaper_to_output(struct cruor_output *out) {
     struct cruor_server *server = out->server;
     struct wlr_box full = {0};
@@ -504,8 +586,71 @@ static void apply_wallpaper_to_output(struct cruor_output *out) {
         wlr_scene_rect_set_size(out->bg_rect, full.width, full.height);
         wlr_scene_rect_set_color(out->bg_rect, (const float *)&server->col_bg);
     }
-    if (!server->wallpaper_buf || server->wallpaper_w <= 0 || server->wallpaper_h <= 0 ||
-        full.width <= 0 || full.height <= 0) {
+
+    const char *wpath = NULL;
+    const char *wmode = "fill";
+    resolve_output_wallpaper(out, &wpath, &wmode);
+
+    struct wlr_buffer *buf = NULL;
+    int bw = 0, bh = 0;
+    if (wpath && *wpath && full.width > 0 && full.height > 0) {
+        if (strcmp(wmode, "tile") == 0) {
+            struct stat sb = {0};
+            struct timespec mt = {0};
+            off_t fsz = 0;
+            ino_t ino = 0;
+            if (stat(wpath, &sb) == 0) {
+                mt = sb.st_mtim;
+                fsz = sb.st_size;
+                ino = sb.st_ino;
+            }
+            if (strcmp(out->wall_path, wpath) != 0 || strcmp(out->wall_mode, "tile") != 0 ||
+                out->wall_w != full.width || out->wall_h != full.height ||
+                !same_stat(&out->wall_mtime, out->wall_size, out->wall_ino, &mt, fsz, ino)) {
+                if (out->wall_buf) { wlr_buffer_drop(out->wall_buf); out->wall_buf = NULL; }
+                snprintf(out->wall_path, sizeof(out->wall_path), "%s", wpath);
+                snprintf(out->wall_mode, sizeof(out->wall_mode), "tile");
+                out->wall_mtime = mt;
+                out->wall_size = fsz;
+                out->wall_ino = ino;
+                out->wall_buf = render_tiled_wallpaper(wpath, full.width, full.height);
+                out->wall_w = full.width;
+                out->wall_h = full.height;
+            }
+            buf = out->wall_buf;
+            bw = full.width;
+            bh = full.height;
+        } else if (strcmp(wpath, server->wallpaper_path) == 0 && server->wallpaper_buf) {
+            buf = server->wallpaper_buf;
+            bw = server->wallpaper_w;
+            bh = server->wallpaper_h;
+        } else {
+            struct stat sb = {0};
+            struct timespec mt = {0};
+            off_t fsz = 0;
+            ino_t ino = 0;
+            if (stat(wpath, &sb) == 0) {
+                mt = sb.st_mtim;
+                fsz = sb.st_size;
+                ino = sb.st_ino;
+            }
+            if (strcmp(out->wall_path, wpath) != 0 || strcmp(out->wall_mode, wmode) != 0 ||
+                !same_stat(&out->wall_mtime, out->wall_size, out->wall_ino, &mt, fsz, ino)) {
+                if (out->wall_buf) { wlr_buffer_drop(out->wall_buf); out->wall_buf = NULL; }
+                snprintf(out->wall_path, sizeof(out->wall_path), "%s", wpath);
+                snprintf(out->wall_mode, sizeof(out->wall_mode), "%s", wmode);
+                out->wall_mtime = mt;
+                out->wall_size = fsz;
+                out->wall_ino = ino;
+                out->wall_buf = load_wallpaper_png(wpath, &out->wall_w, &out->wall_h);
+            }
+            buf = out->wall_buf;
+            bw = out->wall_w;
+            bh = out->wall_h;
+        }
+    }
+
+    if (!buf || bw <= 0 || bh <= 0 || full.width <= 0 || full.height <= 0) {
         if (out->bg_buf) {
             wlr_scene_node_destroy(&out->bg_buf->node);
             out->bg_buf = NULL;
@@ -513,53 +658,82 @@ static void apply_wallpaper_to_output(struct cruor_output *out) {
         return;
     }
     if (!out->bg_buf) {
-        out->bg_buf = wlr_scene_buffer_create(server->bg_tree, server->wallpaper_buf);
+        out->bg_buf = wlr_scene_buffer_create(server->bg_tree, buf);
     } else {
-        wlr_scene_buffer_set_buffer(out->bg_buf, server->wallpaper_buf);
+        wlr_scene_buffer_set_buffer(out->bg_buf, buf);
     }
-    double sx = (double)server->wallpaper_w / (double)full.width;
-    double sy = (double)server->wallpaper_h / (double)full.height;
-    double scale = (sx < sy) ? sx : sy;
-    double cw = (double)full.width * scale;
-    double ch = (double)full.height * scale;
-    struct wlr_fbox src = {
-        .x = ((double)server->wallpaper_w - cw) * 0.5,
-        .y = ((double)server->wallpaper_h - ch) * 0.5,
-        .width = cw,
-        .height = ch,
-    };
+
+    struct wlr_fbox src = {0, 0, (double)bw, (double)bh};
+    int dx = full.x, dy = full.y, dw = full.width, dh = full.height;
+    if (strcmp(wmode, "stretch") == 0 || strcmp(wmode, "tile") == 0) {
+        /* use full box */
+    } else if (strcmp(wmode, "fit") == 0) {
+        double sx = (double)full.width / (double)bw;
+        double sy = (double)full.height / (double)bh;
+        double sc = (sx < sy) ? sx : sy;
+        dw = (int)((double)bw * sc + 0.5);
+        dh = (int)((double)bh * sc + 0.5);
+        dx = full.x + (full.width - dw) / 2;
+        dy = full.y + (full.height - dh) / 2;
+    } else if (strcmp(wmode, "center") == 0) {
+        int cw = bw < full.width ? bw : full.width;
+        int ch = bh < full.height ? bh : full.height;
+        src.x = (double)(bw - cw) * 0.5;
+        src.y = (double)(bh - ch) * 0.5;
+        src.width = (double)cw;
+        src.height = (double)ch;
+        dw = cw;
+        dh = ch;
+        dx = full.x + (full.width - dw) / 2;
+        dy = full.y + (full.height - dh) / 2;
+    } else {
+        double sx = (double)bw / (double)full.width;
+        double sy = (double)bh / (double)full.height;
+        double sc = (sx < sy) ? sx : sy;
+        double cw = (double)full.width * sc;
+        double ch = (double)full.height * sc;
+        src.x = ((double)bw - cw) * 0.5;
+        src.y = ((double)bh - ch) * 0.5;
+        src.width = cw;
+        src.height = ch;
+    }
     wlr_scene_buffer_set_source_box(out->bg_buf, &src);
-    wlr_scene_buffer_set_dest_size(out->bg_buf, full.width, full.height);
-    wlr_scene_node_set_position(&out->bg_buf->node, full.x, full.y);
+    wlr_scene_buffer_set_dest_size(out->bg_buf, dw, dh);
+    wlr_scene_node_set_position(&out->bg_buf->node, dx, dy);
     wlr_scene_node_raise_to_top(&out->bg_buf->node);
 }
 
 static void reload_wallpaper(struct cruor_server *server) {
     struct stat sb;
-    time_t mtime = 0;
+    struct timespec mt = {0};
     off_t fsize = 0;
+    ino_t ino = 0;
     if (server->theme.wallpaper[0] && stat(server->theme.wallpaper, &sb) == 0) {
-        mtime = sb.st_mtime;
+        mt = sb.st_mtim;
         fsize = sb.st_size;
+        ino = sb.st_ino;
     }
-    if (strcmp(server->wallpaper_path, server->theme.wallpaper) == 0 &&
-        server->wallpaper_mtime == mtime && server->wallpaper_size == fsize) {
-        return;
-    }
-    snprintf(server->wallpaper_path, sizeof(server->wallpaper_path), "%s", server->theme.wallpaper);
-    server->wallpaper_mtime = mtime;
-    server->wallpaper_size = fsize;
-    if (server->wallpaper_buf) {
-        wlr_buffer_drop(server->wallpaper_buf);
-        server->wallpaper_buf = NULL;
-        server->wallpaper_w = 0;
-        server->wallpaper_h = 0;
-    }
-    if (server->wallpaper_path[0]) {
-        server->wallpaper_buf = load_wallpaper_png(server->wallpaper_path,
-                                                   &server->wallpaper_w, &server->wallpaper_h);
-        if (!server->wallpaper_buf) {
-            wlr_log(WLR_ERROR, "Failed to load wallpaper PNG: %s", server->wallpaper_path);
+    const char *mode = server->theme.wallpaper_mode[0] ? server->theme.wallpaper_mode : "fill";
+    if (strcmp(server->wallpaper_path, server->theme.wallpaper) != 0 ||
+        strcmp(server->wallpaper_mode, mode) != 0 ||
+        !same_stat(&server->wallpaper_mtime, server->wallpaper_size, server->wallpaper_ino, &mt, fsize, ino)) {
+        snprintf(server->wallpaper_path, sizeof(server->wallpaper_path), "%s", server->theme.wallpaper);
+        snprintf(server->wallpaper_mode, sizeof(server->wallpaper_mode), "%s", mode);
+        server->wallpaper_mtime = mt;
+        server->wallpaper_size = fsize;
+        server->wallpaper_ino = ino;
+        if (server->wallpaper_buf) {
+            wlr_buffer_drop(server->wallpaper_buf);
+            server->wallpaper_buf = NULL;
+            server->wallpaper_w = 0;
+            server->wallpaper_h = 0;
+        }
+        if (server->wallpaper_path[0]) {
+            server->wallpaper_buf = load_wallpaper_png(server->wallpaper_path,
+                                                       &server->wallpaper_w, &server->wallpaper_h);
+            if (!server->wallpaper_buf) {
+                wlr_log(WLR_ERROR, "Failed to load wallpaper PNG: %s", server->wallpaper_path);
+            }
         }
     }
     struct cruor_output *out;
@@ -981,6 +1155,10 @@ static void active_kb_layout_short(struct cruor_server *server, char *out, size_
             }
             out[i] = '\0';
         }
+        if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED) > 0) {
+            size_t len = strlen(out);
+            if (len + 2 < cap) snprintf(out + len, cap - len, "+C");
+        }
         return;
     }
 }
@@ -1325,6 +1503,7 @@ static void switch_workspace_on_output(struct cruor_output *out, int ws) {
     server->active_output_idx = output_index(server, out);
     server->focused_view = NULL;
     deactivate_constraint(server);
+    update_idle_inhibitors(server);
     struct cruor_view *match = mru_candidate(out, NULL);
     arrange_output_views(out);
     if (match) {
@@ -2388,6 +2567,49 @@ static void server_cursor_frame(struct wl_listener *listener, void *data) {
     wlr_seat_pointer_notify_frame(server->seat);
 }
 
+static void update_idle_inhibitors(struct cruor_server *server) {
+    if (!server->idle_notifier) return;
+    bool inhibited = false;
+    struct cruor_idle_inhibitor *inh;
+    wl_list_for_each(inh, &server->idle_inhibitors, link) {
+        struct wlr_surface *surf = inh->inhibitor ? inh->inhibitor->surface : NULL;
+        if (!surf || !surf->mapped) continue;
+        struct cruor_view *v = find_view_by_surface(server, surf);
+        if (!v) {
+            inhibited = true;
+            break;
+        }
+        if (v->mapped && v->output && view_visible_on_output(v, v->output)) {
+            inhibited = true;
+            break;
+        }
+    }
+    wlr_idle_notifier_v1_set_inhibited(server->idle_notifier, inhibited);
+}
+
+static void idle_inhibitor_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct cruor_idle_inhibitor *inh = wl_container_of(listener, inh, destroy);
+    struct cruor_server *server = inh->server;
+    wl_list_remove(&inh->destroy.link);
+    wl_list_remove(&inh->link);
+    free(inh);
+    update_idle_inhibitors(server);
+}
+
+static void handle_new_idle_inhibitor(struct wl_listener *listener, void *data) {
+    struct cruor_server *server = wl_container_of(listener, server, new_idle_inhibitor);
+    struct wlr_idle_inhibitor_v1 *wi = data;
+    struct cruor_idle_inhibitor *inh = calloc(1, sizeof(*inh));
+    if (!inh) return;
+    inh->server = server;
+    inh->inhibitor = wi;
+    inh->destroy.notify = idle_inhibitor_destroy;
+    wl_signal_add(&wi->events.destroy, &inh->destroy);
+    wl_list_insert(&server->idle_inhibitors, &inh->link);
+    update_idle_inhibitors(server);
+}
+
 static void constraint_handle_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct cruor_server *server = wl_container_of(listener, server, constraint_destroy);
@@ -2665,9 +2887,42 @@ static void handle_output_mgr_test(struct wl_listener *listener, void *data) {
 static void output_frame(struct wl_listener *listener, void *data) {
     (void)data;
     struct cruor_output *out = wl_container_of(listener, out, frame);
-    struct wlr_scene_output *so = wlr_scene_get_scene_output(out->server->scene, out->wlr_output);
+    struct cruor_server *server = out->server;
+    struct wlr_scene_output *so = wlr_scene_get_scene_output(server->scene, out->wlr_output);
     if (!so) return;
-    wlr_scene_output_commit(so, NULL);
+
+    bool want_tearing = false;
+    if (server->tearing_mgr && !server->locked) {
+        struct cruor_view *v;
+        wl_list_for_each(v, &server->views, link) {
+            if (v->mapped && v->fullscreen && v->output == out && view_visible_on_output(v, out)) {
+                struct wlr_surface *surf = view_surface(v);
+                if (surf &&
+                    wlr_tearing_control_manager_v1_surface_hint_from_surface(server->tearing_mgr, surf) ==
+                        WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC) {
+                    want_tearing = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (want_tearing) {
+        struct wlr_output_state state;
+        wlr_output_state_init(&state);
+        if (wlr_scene_output_build_state(so, &state, NULL)) {
+            state.tearing_page_flip = true;
+            if (!wlr_output_test_state(out->wlr_output, &state)) {
+                state.tearing_page_flip = false;
+            }
+            wlr_output_commit_state(out->wlr_output, &state);
+        } else {
+            wlr_scene_output_commit(so, NULL);
+        }
+        wlr_output_state_finish(&state);
+    } else {
+        wlr_scene_output_commit(so, NULL);
+    }
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     wlr_scene_output_send_frame_done(so, &now);
@@ -2718,6 +2973,7 @@ static void output_destroy(struct wl_listener *listener, void *data) {
         if (out->ws_trees[i]) wlr_scene_node_destroy(&out->ws_trees[i]->node);
     }
     if (out->ws_group) wlr_ext_workspace_group_handle_v1_destroy(out->ws_group);
+    if (out->wall_buf) wlr_buffer_drop(out->wall_buf);
     if (out->bg_buf) wlr_scene_node_destroy(&out->bg_buf->node);
     if (out->bg_rect) wlr_scene_node_destroy(&out->bg_rect->node);
     free(out);
@@ -2991,6 +3247,7 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
     notify_view_scale(v);
     create_foreign_toplevel(v);
     if (v->output) arrange_output_views(v->output);
+    update_idle_inhibitors(v->server);
     if (v->output && view_visible_on_output(v, v->output)) {
         focus_view(v);
     } else {
@@ -3017,6 +3274,7 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
         }
     }
     if (v->output) arrange_output_views(v->output);
+    update_idle_inhibitors(v->server);
     broadcast_ipc(v->server);
 }
 
@@ -3565,6 +3823,76 @@ static void handle_ipc_cmd(struct cruor_server *server, int cfd, const char *lin
         spawn_cmd(server, line + 6);
     } else if (strcmp(line, "reload") == 0) {
         reload_theme(server);
+    } else if (strncmp(line, "wallpaper ", 10) == 0) {
+        char argbuf[512];
+        snprintf(argbuf, sizeof(argbuf), "%s", line + 10);
+        char *p1 = argbuf;
+        while (*p1 == ' ') p1++;
+        if (strncmp(p1, "clear", 5) == 0 && (p1[5] == '\0' || p1[5] == ' ')) {
+            char *oname = p1 + 5;
+            while (*oname == ' ') oname++;
+            if (*oname) {
+                for (int i = 0; i < server->theme.n_wall_outputs; i++) {
+                    if (strcmp(server->theme.wall_outputs[i].output, oname) == 0) {
+                        server->theme.wall_outputs[i].path[0] = '\0';
+                    }
+                }
+            } else {
+                server->theme.wallpaper[0] = '\0';
+            }
+            reload_wallpaper(server);
+        } else {
+            char wpath[256] = {0}, wmode[16] = "fill", wout[64] = {0};
+            if (*p1 == '"') {
+                p1++;
+                char *q = strchr(p1, '"');
+                if (q) {
+                    *q = '\0';
+                    snprintf(wpath, sizeof(wpath), "%.255s", p1);
+                    p1 = q + 1;
+                    while (*p1 == ' ') p1++;
+                }
+            } else {
+                char *sp = strchr(p1, ' ');
+                if (sp) {
+                    *sp = '\0';
+                    snprintf(wpath, sizeof(wpath), "%.255s", p1);
+                    p1 = sp + 1;
+                    while (*p1 == ' ') p1++;
+                } else {
+                    snprintf(wpath, sizeof(wpath), "%.255s", p1);
+                    p1 = "";
+                }
+            }
+            if (*p1) {
+                char *sp = strchr(p1, ' ');
+                if (sp) {
+                    *sp = '\0';
+                    snprintf(wmode, sizeof(wmode), "%.15s", p1);
+                    p1 = sp + 1;
+                    while (*p1 == ' ') p1++;
+                    if (*p1) snprintf(wout, sizeof(wout), "%.63s", p1);
+                } else {
+                    snprintf(wmode, sizeof(wmode), "%.15s", p1);
+                }
+            }
+            if (wout[0]) {
+                int idx = -1;
+                for (int i = 0; i < server->theme.n_wall_outputs; i++) {
+                    if (strcmp(server->theme.wall_outputs[i].output, wout) == 0) { idx = i; break; }
+                }
+                if (idx < 0 && server->theme.n_wall_outputs < CRUOR_MAX_WALL_OUT) idx = server->theme.n_wall_outputs++;
+                if (idx >= 0) {
+                    snprintf(server->theme.wall_outputs[idx].output, sizeof(server->theme.wall_outputs[idx].output), "%s", wout);
+                    snprintf(server->theme.wall_outputs[idx].path, sizeof(server->theme.wall_outputs[idx].path), "%s", wpath);
+                    snprintf(server->theme.wall_outputs[idx].mode, sizeof(server->theme.wall_outputs[idx].mode), "%s", wmode);
+                }
+            } else {
+                snprintf(server->theme.wallpaper, sizeof(server->theme.wallpaper), "%s", wpath);
+                snprintf(server->theme.wallpaper_mode, sizeof(server->theme.wallpaper_mode), "%s", wmode);
+            }
+            reload_wallpaper(server);
+        }
     } else if (strcmp(line, "toggle_float") == 0) {
         toggle_view_floating(server->focused_view, false);
     } else if (strcmp(line, "overview") == 0) {
@@ -3799,13 +4127,16 @@ int main(int argc, char *argv[]) {
     wlr_screencopy_manager_v1_create(server.wl_display);
     wlr_viewporter_create(server.wl_display);
     wlr_fractional_scale_manager_v1_create(server.wl_display, 1);
-    wlr_idle_inhibit_v1_create(server.wl_display);
+    wl_list_init(&server.idle_inhibitors);
+    server.idle_inhibit_mgr = wlr_idle_inhibit_v1_create(server.wl_display);
+    server.new_idle_inhibitor.notify = handle_new_idle_inhibitor;
+    wl_signal_add(&server.idle_inhibit_mgr->events.new_inhibitor, &server.new_idle_inhibitor);
     server.idle_notifier = wlr_idle_notifier_v1_create(server.wl_display);
     server.rel_ptr_mgr = wlr_relative_pointer_manager_v1_create(server.wl_display);
     server.ptr_constraints = wlr_pointer_constraints_v1_create(server.wl_display);
     server.new_ptr_constraint.notify = server_new_ptr_constraint;
     wl_signal_add(&server.ptr_constraints->events.new_constraint, &server.new_ptr_constraint);
-    wlr_tearing_control_manager_v1_create(server.wl_display, 1);
+    server.tearing_mgr = wlr_tearing_control_manager_v1_create(server.wl_display, 1);
 
     int drm_fd = wlr_renderer_get_drm_fd(server.renderer);
     if (drm_fd >= 0) {
@@ -3947,7 +4278,7 @@ int main(int argc, char *argv[]) {
     if (!wlr_backend_start(server.backend)) return 1;
 
     setenv("WAYLAND_DISPLAY", socket, 1);
-    wlr_log(WLR_INFO, "cruorwm 0.5.1 listening on WAYLAND_DISPLAY=%s", socket);
+    wlr_log(WLR_INFO, "cruorwm 0.6.0 listening on WAYLAND_DISPLAY=%s", socket);
     if (startup_cmd) spawn_cmd(&server, startup_cmd);
     for (int i = 0; i < server.config.n_exec_once; i++) {
         spawn_cmd(&server, server.config.exec_once[i]);
@@ -3989,6 +4320,13 @@ int main(int argc, char *argv[]) {
     wl_list_remove(&server.new_xdg_deco.link);
     wl_list_remove(&server.new_layer_surface.link);
     wl_list_remove(&server.new_lock.link);
+    struct cruor_idle_inhibitor *inh, *inh_tmp;
+    wl_list_for_each_safe(inh, inh_tmp, &server.idle_inhibitors, link) {
+        wl_list_remove(&inh->destroy.link);
+        wl_list_remove(&inh->link);
+        free(inh);
+    }
+    wl_list_remove(&server.new_idle_inhibitor.link);
     wl_list_remove(&server.new_ptr_constraint.link);
     wl_list_remove(&server.output_mgr_apply.link);
     wl_list_remove(&server.output_mgr_test.link);
@@ -4011,6 +4349,7 @@ int main(int argc, char *argv[]) {
 
     struct cruor_output *out, *out_tmp;
     wl_list_for_each_safe(out, out_tmp, &server.outputs, link) {
+        if (out->wall_buf) { wlr_buffer_drop(out->wall_buf); out->wall_buf = NULL; }
         out->bg_buf = NULL;
         out->bg_rect = NULL;
         for (int i = 0; i < NUM_WORKSPACES; i++) out->ws_trees[i] = NULL;

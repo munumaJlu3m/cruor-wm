@@ -3,8 +3,16 @@
 
 #include <stdbool.h>
 
+#define CRUOR_MAX_WALL_OUT 8
+
 struct cruor_rgba {
     float r, g, b, a;
+};
+
+struct cruor_wall_override {
+    char output[64];
+    char path[256];
+    char mode[16];
 };
 
 struct cruor_theme {
@@ -18,6 +26,9 @@ struct cruor_theme {
     char fg_hex[16];
     char fg_dim_hex[16];
     char wallpaper[256];
+    char wallpaper_mode[16];
+    struct cruor_wall_override wall_outputs[CRUOR_MAX_WALL_OUT];
+    int n_wall_outputs;
     int gap;
     int border_width;
     int bar_height;

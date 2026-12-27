@@ -40,7 +40,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    char cmd[512] = {0};
+    char cmd[1024] = {0};
     size_t pos = 0;
     for (int i = 1; i < argc && pos < sizeof(cmd) - 2; i++) {
         if (i > 1 && pos < sizeof(cmd) - 2) cmd[pos++] = ' ';

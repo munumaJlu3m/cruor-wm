@@ -1,5 +1,5 @@
 project('cruor-wm', 'c',
-  version: '0.5.1',
+  version: '0.6.0',
   license: 'MIT',
   default_options: [
     'c_std=c99',
@@ -114,9 +114,13 @@ install_data([
 install_data('fastfetch/logo.txt',
   install_dir: join_paths(get_option('datadir'), 'cruor-wm', 'fastfetch'))
 
-install_data(['bin/cruor-theme', 'bin/cruor-wm-session', 'bin/cruor-browser'],
+install_data(['bin/cruor-theme', 'bin/cruor-wm-session', 'bin/cruor-browser', 'bin/cruor-wallpaper', 'bin/cruor-settings'],
   install_dir: get_option('bindir'),
   install_mode: 'rwxr-xr-x')
+
+install_symlink('wallpaper',
+  pointing_to: 'cruor-wallpaper',
+  install_dir: get_option('bindir'))
 
 install_data('data/cruorwm.desktop',
   install_dir: join_paths(get_option('datadir'), 'wayland-sessions'))
