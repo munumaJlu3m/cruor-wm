@@ -1000,13 +1000,13 @@ static void render_bar(struct bar_state *st, bool force) {
     bool osd_active = (st->osd_until_ms > now_mono_ms() && st->osd_label[0]);
     char sig[768];
     snprintf(sig, sizeof(sig),
-             "%dx%d|%s|%d|%u|%u|%s|%s|%s|%s|%d|%d|%d|%d|%d|%s|%s|%s|%s|%d|%s|%s|%d|%s",
+             "%dx%d|%s|%d|%u|%u|%s|%s|%s|%s|%d|%d|%d|%d|%d|%s|%s|%s|%s|%d|%s|%s|%u|%s|%d",
              st->width, st->height, st->theme.name, st->cur_ws, st->occ_mask, st->urgent_mask,
              st->mode_tag, st->kb_tag, st->layout_tag, st->title,
              st->cpu_pct, st->temp_c, st->bat_pct, (int)st->bat_charging, (int)st->gpu_active,
              st->vol_str, st->net_str, st->bt_str, st->mpris_str, (int)st->dnd_active,
-             clock_s, ram_s, cruor_sni_count(st->sni),
-             osd_active ? st->osd_label : "");
+             clock_s, ram_s, cruor_sni_rev(st->sni),
+             osd_active ? st->osd_label : "", osd_active ? st->osd_pct : -1);
     if (!force && strcmp(sig, st->last_sig) == 0) {
         st->need_redraw = false;
         return;

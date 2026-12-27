@@ -274,6 +274,9 @@ border-radius=0
 default-timeout=4000
 margin=10
 padding=10
+
+[mode=do-not-disturb]
+invisible=1
 EOF
 
     cat > "$SWAYLOCK_CFG/config" <<EOF
@@ -315,17 +318,18 @@ EOF
 if [ "\${TERM:-}" = "linux" ]; then
     printf '\033]P0%s\033]P1%s\033]P2%s\033]P3%s\033]P4%s\033]P5%s\033]P6%s\033]P7%s' \
         "$(hex_no_hash "$bg")" "$(hex_no_hash "$accent")" "$(hex_no_hash "$border_active")" "$(hex_no_hash "$accent")" \
+        "$(hex_no_hash "$border_active")" "$(hex_no_hash "$accent")" "$(hex_no_hash "$fg_dim")" "$(hex_no_hash "$fg")"
+    printf '\033]P8%s\033]P9%s\033]PA%s\033]PB%s\033]PC%s\033]PD%s\033]PE%s\033]PF%s' \
+        "$(hex_no_hash "$surface")" "$(hex_no_hash "$accent")" "$(hex_no_hash "$border_active")" "$(hex_no_hash "$accent")" \
         "$(hex_no_hash "$border_active")" "$(hex_no_hash "$accent")" "$(hex_no_hash "$fg")" "$(hex_no_hash "$fg")"
 fi
 EOF
 
     cat > "$WM_CFG/ly-theme.ini" <<EOF
-# CruorLinux ly palette snippet (${name})
-bg = 0x00$(hex_no_hash "$bg")
-fg = 0x00$(hex_no_hash "$fg")
-border_fg = 0x00$(hex_no_hash "$border_active")
-error_fg = 0x00$(hex_no_hash "$accent")
-input_fg = 0x00$(hex_no_hash "$fg")
+# CruorLinux ly palette reference (${name})
+# ly 0.6.0 (termbox_next) uses ANSI palette indices (0-15), not 24-bit hex.
+# Adjust /etc/ly/config.ini manually if needed (bg = 0, fg = 8).
+# Theme colors: bg=${bg} bar_bg=${bar_bg} surface=${surface} accent=${accent} fg=${fg}
 EOF
 
     cat > "$WM_CFG/limine-theme.conf" <<EOF
@@ -340,11 +344,7 @@ EOF
 
     if [ "$apply_sys" -eq 1 ] && [ "$(id -u)" -eq 0 ]; then
         if [ -f /etc/ly/config.ini ]; then
-            sed -i \
-                -e "s/^bg = .*/bg = 0x00$(hex_no_hash "$bg")/" \
-                -e "s/^fg = .*/fg = 0x00$(hex_no_hash "$fg")/" \
-                -e "s/^border_fg = .*/border_fg = 0x00$(hex_no_hash "$border_active")/" \
-                /etc/ly/config.ini || true
+            echo "Note: ly 0.6.0 uses numeric ANSI color indices; /etc/ly/config.ini left untouched." >&2
         fi
     fi
 

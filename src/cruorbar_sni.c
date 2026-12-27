@@ -4,23 +4,43 @@
 
 #ifdef HAVE_DBUS_SNI
 
+#include <cairo/cairo.h>
 #include <dbus/dbus.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
 #define WATCHER_BUS "org.kde.StatusNotifierWatcher"
 #define WATCHER_PATH "/StatusNotifierWatcher"
 #define WATCHER_IFACE "org.kde.StatusNotifierWatcher"
 #define ITEM_IFACE "org.kde.StatusNotifierItem"
+#define MENU_IFACE "com.canonical.dbusmenu"
 
 struct cruor_sni {
     DBusConnection *conn;
     int fd;
     struct cruor_sni_item items[CRUOR_SNI_MAX_ITEMS];
     int n_items;
+    unsigned rev;
     bool dirty;
 };
+
+struct sni_req_ctx {
+    struct cruor_sni *sni;
+    char bus[128];
+    char path[128];
+    char menu_path[128];
+    int click_x;
+    int click_y;
+};
+
+static void bump_dirty(struct cruor_sni *sni) {
+    sni->rev++;
+    sni->dirty = true;
+}
 
 static int find_item(struct cruor_sni *sni, const char *bus, const char *path) {
     for (int i = 0; i < sni->n_items; i++) {
@@ -31,12 +51,26 @@ static int find_item(struct cruor_sni *sni, const char *bus, const char *path) {
     return -1;
 }
 
-static void remove_by_bus(struct cruor_sni *sni, const char *bus) {
+static void emit_watcher_signal(struct cruor_sni *sni, const char *sig, const char *id) {
+    DBusMessage *msg = dbus_message_new_signal(WATCHER_PATH, WATCHER_IFACE, sig);
+    if (!msg) return;
+    dbus_message_append_args(msg, DBUS_TYPE_STRING, &id, DBUS_TYPE_INVALID);
+    dbus_connection_send(sni->conn, msg, NULL);
+    dbus_message_unref(msg);
+}
+
+static void remove_by_name_or_owner(struct cruor_sni *sni, const char *name, const char *old_own) {
     for (int i = 0; i < sni->n_items; ) {
-        if (strcmp(sni->items[i].bus, bus) == 0) {
+        bool match_name = (name && *name && strcmp(sni->items[i].bus, name) == 0);
+        bool match_owner = (old_own && *old_own && sni->items[i].owner[0] &&
+                            strcmp(sni->items[i].owner, old_own) == 0);
+        if (match_name || match_owner) {
+            char full_id[260];
+            snprintf(full_id, sizeof(full_id), "%s%s", sni->items[i].bus, sni->items[i].path);
             for (int j = i; j < sni->n_items - 1; j++) sni->items[j] = sni->items[j + 1];
             sni->n_items--;
-            sni->dirty = true;
+            bump_dirty(sni);
+            emit_watcher_signal(sni, "StatusNotifierItemUnregistered", full_id);
         } else {
             i++;
         }
@@ -44,17 +78,18 @@ static void remove_by_bus(struct cruor_sni *sni, const char *bus) {
 }
 
 static void scale_argb_icon(struct cruor_sni_item *it, int sw, int sh, const uint8_t *bytes, int nbytes) {
-    if (sw <= 0 || sh <= 0 || nbytes < sw * sh * 4) return;
+    if (sw <= 0 || sh <= 0) return;
+    int64_t need = (int64_t)sw * (int64_t)sh * 4;
+    if (need <= 0 || (int64_t)nbytes < need) return;
     for (int dy = 0; dy < CRUOR_SNI_ICON_SZ; dy++) {
         int sy = (dy * sh) / CRUOR_SNI_ICON_SZ;
         for (int dx = 0; dx < CRUOR_SNI_ICON_SZ; dx++) {
             int sx = (dx * sw) / CRUOR_SNI_ICON_SZ;
-            size_t off = (size_t)(sy * sw + sx) * 4;
+            size_t off = (size_t)((int64_t)sy * sw + sx) * 4;
             uint32_t a = bytes[off + 0];
             uint32_t r = bytes[off + 1];
             uint32_t g = bytes[off + 2];
             uint32_t b = bytes[off + 3];
-            /* Cairo ARGB32 uses premultiplied host-endian channels */
             if (a < 255) {
                 r = (r * a + 127) / 255;
                 g = (g * a + 127) / 255;
@@ -66,14 +101,89 @@ static void scale_argb_icon(struct cruor_sni_item *it, int sw, int sh, const uin
     it->has_icon = true;
 }
 
-static void query_item_props(struct cruor_sni *sni, struct cruor_sni_item *it) {
-    DBusMessage *msg = dbus_message_new_method_call(it->bus, it->path, "org.freedesktop.DBus.Properties", "GetAll");
-    if (!msg) return;
-    const char *iface = ITEM_IFACE;
-    dbus_message_append_args(msg, DBUS_TYPE_STRING, &iface, DBUS_TYPE_INVALID);
-    DBusMessage *reply = dbus_connection_send_with_reply_and_block(sni->conn, msg, 150, NULL);
-    dbus_message_unref(msg);
-    if (!reply) return;
+static bool load_icon_from_png(struct cruor_sni_item *it, const char *png_path) {
+    cairo_surface_t *src = cairo_image_surface_create_from_png(png_path);
+    if (!src || cairo_surface_status(src) != CAIRO_STATUS_SUCCESS) {
+        if (src) cairo_surface_destroy(src);
+        return false;
+    }
+    int sw = cairo_image_surface_get_width(src);
+    int sh = cairo_image_surface_get_height(src);
+    if (sw <= 0 || sh <= 0) {
+        cairo_surface_destroy(src);
+        return false;
+    }
+    cairo_surface_t *dst = cairo_image_surface_create_for_data(
+        (unsigned char *)it->icon_argb, CAIRO_FORMAT_ARGB32,
+        CRUOR_SNI_ICON_SZ, CRUOR_SNI_ICON_SZ, CRUOR_SNI_ICON_SZ * 4);
+    cairo_t *cr = cairo_create(dst);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    cairo_scale(cr, (double)CRUOR_SNI_ICON_SZ / (double)sw, (double)CRUOR_SNI_ICON_SZ / (double)sh);
+    cairo_set_source_surface(cr, src, 0, 0);
+    cairo_paint(cr);
+    cairo_destroy(cr);
+    cairo_surface_flush(dst);
+    cairo_surface_destroy(dst);
+    cairo_surface_destroy(src);
+    it->has_icon = true;
+    return true;
+}
+
+static void resolve_icon_name(struct cruor_sni_item *it) {
+    if (!it->icon_name[0]) return;
+    if (it->icon_name[0] == '/' && access(it->icon_name, R_OK) == 0) {
+        load_icon_from_png(it, it->icon_name);
+        return;
+    }
+    static const char *sizes[] = {"16x16", "22x22", "24x24", "32x32", "48x48", "64x64", NULL};
+    static const char *themes[] = {"hicolor", "Adwaita", NULL};
+    const char *home = getenv("HOME");
+    char p[512];
+    for (int ti = 0; themes[ti]; ti++) {
+        for (int si = 0; sizes[si]; si++) {
+            if (home && *home) {
+                snprintf(p, sizeof(p), "%s/.local/share/icons/%s/%s/apps/%s.png",
+                         home, themes[ti], sizes[si], it->icon_name);
+                if (access(p, R_OK) == 0 && load_icon_from_png(it, p)) return;
+            }
+            snprintf(p, sizeof(p), "/usr/share/icons/%s/%s/apps/%s.png",
+                     themes[ti], sizes[si], it->icon_name);
+            if (access(p, R_OK) == 0 && load_icon_from_png(it, p)) return;
+            snprintf(p, sizeof(p), "/usr/share/icons/%s/%s/status/%s.png",
+                     themes[ti], sizes[si], it->icon_name);
+            if (access(p, R_OK) == 0 && load_icon_from_png(it, p)) return;
+        }
+    }
+    snprintf(p, sizeof(p), "/usr/share/pixmaps/%s.png", it->icon_name);
+    if (access(p, R_OK) == 0) load_icon_from_png(it, p);
+}
+
+static void on_props_reply(DBusPendingCall *pc, void *user_data) {
+    struct sni_req_ctx *ctx = user_data;
+    struct cruor_sni *sni = ctx->sni;
+    DBusMessage *reply = dbus_pending_call_steal_reply(pc);
+    dbus_pending_call_unref(pc);
+    if (!reply) {
+        free(ctx);
+        return;
+    }
+    if (dbus_message_get_type(reply) != DBUS_MESSAGE_TYPE_METHOD_RETURN) {
+        dbus_message_unref(reply);
+        free(ctx);
+        return;
+    }
+    int idx = find_item(sni, ctx->bus, ctx->path);
+    if (idx < 0) {
+        dbus_message_unref(reply);
+        free(ctx);
+        return;
+    }
+    struct cruor_sni_item *it = &sni->items[idx];
+    bool got_pixmap = false;
+    char new_icon_name[128] = {0};
 
     DBusMessageIter iter, arr, entry, var;
     if (dbus_message_iter_init(reply, &iter) && dbus_message_iter_get_arg_type(&iter) == DBUS_TYPE_ARRAY) {
@@ -90,8 +200,18 @@ static void query_item_props(struct cruor_sni *sni, struct cruor_sni_item *it) {
                     if ((strcmp(key, "Id") == 0 || strcmp(key, "Title") == 0) && vtype == DBUS_TYPE_STRING) {
                         const char *val = NULL;
                         dbus_message_iter_get_basic(&var, &val);
-                        if (val && *val && (strcmp(key, "Id") == 0 || !it->label[0])) {
+                        if (val && *val && (strcmp(key, "Title") == 0 || !it->label[0] || strcmp(it->label, "?") == 0)) {
                             snprintf(it->label, sizeof(it->label), "%s", val);
+                        }
+                    } else if (strcmp(key, "IconName") == 0 && vtype == DBUS_TYPE_STRING) {
+                        const char *val = NULL;
+                        dbus_message_iter_get_basic(&var, &val);
+                        if (val && *val) snprintf(new_icon_name, sizeof(new_icon_name), "%s", val);
+                    } else if (strcmp(key, "Menu") == 0 && vtype == DBUS_TYPE_OBJECT_PATH) {
+                        const char *val = NULL;
+                        dbus_message_iter_get_basic(&var, &val);
+                        if (val && *val && strcmp(val, "/") != 0) {
+                            snprintf(it->menu_path, sizeof(it->menu_path), "%s", val);
                         }
                     } else if (strcmp(key, "IconPixmap") == 0 && vtype == DBUS_TYPE_ARRAY) {
                         DBusMessageIter pics, st, px;
@@ -113,9 +233,11 @@ static void query_item_props(struct cruor_sni *sni, struct cruor_sni_item *it) {
                                 int nbytes = 0;
                                 dbus_message_iter_recurse(&st, &px);
                                 dbus_message_iter_get_fixed_array(&px, &bytes, &nbytes);
-                                if (bytes && nbytes >= w * h * 4) {
+                                int64_t need = (int64_t)w * (int64_t)h * 4;
+                                if (bytes && need > 0 && (int64_t)nbytes >= need) {
                                     scale_argb_icon(it, w, h, bytes, nbytes);
                                     best_w = w;
+                                    got_pixmap = true;
                                 }
                             }
                             dbus_message_iter_next(&pics);
@@ -126,15 +248,77 @@ static void query_item_props(struct cruor_sni *sni, struct cruor_sni_item *it) {
             dbus_message_iter_next(&arr);
         }
     }
+    if (new_icon_name[0]) {
+        snprintf(it->icon_name, sizeof(it->icon_name), "%s", new_icon_name);
+        if (!got_pixmap) resolve_icon_name(it);
+    }
+    bump_dirty(sni);
     dbus_message_unref(reply);
+    free(ctx);
 }
 
-static void emit_watcher_signal(struct cruor_sni *sni, const char *sig, const char *id) {
-    DBusMessage *msg = dbus_message_new_signal(WATCHER_PATH, WATCHER_IFACE, sig);
+static void request_item_props_async(struct cruor_sni *sni, const struct cruor_sni_item *it) {
+    DBusMessage *msg = dbus_message_new_method_call(it->bus, it->path, "org.freedesktop.DBus.Properties", "GetAll");
     if (!msg) return;
-    dbus_message_append_args(msg, DBUS_TYPE_STRING, &id, DBUS_TYPE_INVALID);
-    dbus_connection_send(sni->conn, msg, NULL);
+    const char *iface = ITEM_IFACE;
+    dbus_message_append_args(msg, DBUS_TYPE_STRING, &iface, DBUS_TYPE_INVALID);
+    DBusPendingCall *pc = NULL;
+    if (!dbus_connection_send_with_reply(sni->conn, msg, &pc, 1500) || !pc) {
+        dbus_message_unref(msg);
+        return;
+    }
     dbus_message_unref(msg);
+    struct sni_req_ctx *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx) {
+        dbus_pending_call_cancel(pc);
+        dbus_pending_call_unref(pc);
+        return;
+    }
+    ctx->sni = sni;
+    snprintf(ctx->bus, sizeof(ctx->bus), "%s", it->bus);
+    snprintf(ctx->path, sizeof(ctx->path), "%s", it->path);
+    dbus_pending_call_set_notify(pc, on_props_reply, ctx, NULL);
+}
+
+static void on_owner_reply(DBusPendingCall *pc, void *user_data) {
+    struct sni_req_ctx *ctx = user_data;
+    struct cruor_sni *sni = ctx->sni;
+    DBusMessage *reply = dbus_pending_call_steal_reply(pc);
+    dbus_pending_call_unref(pc);
+    if (reply && dbus_message_get_type(reply) == DBUS_MESSAGE_TYPE_METHOD_RETURN) {
+        const char *own = NULL;
+        if (dbus_message_get_args(reply, NULL, DBUS_TYPE_STRING, &own, DBUS_TYPE_INVALID) && own && *own) {
+            int idx = find_item(sni, ctx->bus, ctx->path);
+            if (idx >= 0) snprintf(sni->items[idx].owner, sizeof(sni->items[idx].owner), "%s", own);
+        }
+    }
+    if (reply) dbus_message_unref(reply);
+    free(ctx);
+}
+
+static void resolve_owner_async(struct cruor_sni *sni, const struct cruor_sni_item *it) {
+    if (it->bus[0] == ':') return;
+    DBusMessage *msg = dbus_message_new_method_call("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                                    "org.freedesktop.DBus", "GetNameOwner");
+    if (!msg) return;
+    const char *b = it->bus;
+    dbus_message_append_args(msg, DBUS_TYPE_STRING, &b, DBUS_TYPE_INVALID);
+    DBusPendingCall *pc = NULL;
+    if (!dbus_connection_send_with_reply(sni->conn, msg, &pc, 1000) || !pc) {
+        dbus_message_unref(msg);
+        return;
+    }
+    dbus_message_unref(msg);
+    struct sni_req_ctx *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx) {
+        dbus_pending_call_cancel(pc);
+        dbus_pending_call_unref(pc);
+        return;
+    }
+    ctx->sni = sni;
+    snprintf(ctx->bus, sizeof(ctx->bus), "%s", it->bus);
+    snprintf(ctx->path, sizeof(ctx->path), "%s", it->path);
+    dbus_pending_call_set_notify(pc, on_owner_reply, ctx, NULL);
 }
 
 static void register_item(struct cruor_sni *sni, const char *sender, const char *service) {
@@ -154,15 +338,29 @@ static void register_item(struct cruor_sni *sni, const char *sender, const char 
     struct cruor_sni_item *it = &sni->items[sni->n_items];
     memset(it, 0, sizeof(*it));
     snprintf(it->bus, sizeof(it->bus), "%s", bus);
+    if (bus[0] == ':') snprintf(it->owner, sizeof(it->owner), "%s", bus);
+    else if (sender && sender[0] == ':') snprintf(it->owner, sizeof(it->owner), "%s", sender);
     snprintf(it->path, sizeof(it->path), "%s", path);
     snprintf(it->label, sizeof(it->label), "?");
-    query_item_props(sni, it);
     sni->n_items++;
-    sni->dirty = true;
+    bump_dirty(sni);
+
+    request_item_props_async(sni, it);
+    if (bus[0] != ':' && !it->owner[0]) resolve_owner_async(sni, it);
 
     char full_id[260];
     snprintf(full_id, sizeof(full_id), "%s%s", bus, path);
     emit_watcher_signal(sni, "StatusNotifierItemRegistered", full_id);
+}
+
+static void refresh_by_sender(struct cruor_sni *sni, const char *sender) {
+    if (!sender || !*sender) return;
+    for (int i = 0; i < sni->n_items; i++) {
+        if (strcmp(sni->items[i].bus, sender) == 0 ||
+            (sni->items[i].owner[0] && strcmp(sni->items[i].owner, sender) == 0)) {
+            request_item_props_async(sni, &sni->items[i]);
+        }
+    }
 }
 
 static void append_prop_items(DBusMessageIter *out, struct cruor_sni *sni) {
@@ -179,6 +377,161 @@ static void append_prop_items(DBusMessageIter *out, struct cruor_sni *sni) {
     dbus_message_iter_close_container(out, &var);
 }
 
+static void send_menu_event(struct cruor_sni *sni, const char *bus, const char *menu_path, int32_t item_id) {
+    DBusMessage *msg = dbus_message_new_method_call(bus, menu_path, MENU_IFACE, "Event");
+    if (!msg) return;
+    DBusMessageIter iter, var;
+    const char *ev_type = "clicked";
+    const char *empty = "";
+    dbus_uint32_t ts = (dbus_uint32_t)time(NULL);
+    dbus_message_iter_init_append(msg, &iter);
+    dbus_message_iter_append_basic(&iter, DBUS_TYPE_INT32, &item_id);
+    dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING, &ev_type);
+    dbus_message_iter_open_container(&iter, DBUS_TYPE_VARIANT, "s", &var);
+    dbus_message_iter_append_basic(&var, DBUS_TYPE_STRING, &empty);
+    dbus_message_iter_close_container(&iter, &var);
+    dbus_message_iter_append_basic(&iter, DBUS_TYPE_UINT32, &ts);
+    dbus_connection_send(sni->conn, msg, NULL);
+    dbus_connection_flush(sni->conn);
+    dbus_message_unref(msg);
+}
+
+static void send_context_menu_fallback(struct cruor_sni *sni, const char *bus, const char *path, int x, int y) {
+    DBusMessage *msg = dbus_message_new_method_call(bus, path, ITEM_IFACE, "ContextMenu");
+    if (!msg) return;
+    dbus_int32_t dx = x, dy = y;
+    dbus_message_append_args(msg, DBUS_TYPE_INT32, &dx, DBUS_TYPE_INT32, &dy, DBUS_TYPE_INVALID);
+    dbus_connection_send(sni->conn, msg, NULL);
+    dbus_connection_flush(sni->conn);
+    dbus_message_unref(msg);
+}
+
+static int run_fuzzel_menu(const char *ids_and_labels) {
+    int in_pipe[2], out_pipe[2];
+    if (pipe(in_pipe) != 0) return -1;
+    if (pipe(out_pipe) != 0) {
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(in_pipe[0], STDIN_FILENO);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        execlp("fuzzel", "fuzzel", "--dmenu", "-p", "tray> ", (char *)NULL);
+        _exit(127);
+    }
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    if (pid < 0) {
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        return -1;
+    }
+    size_t len = strlen(ids_and_labels);
+    ssize_t w = write(in_pipe[1], ids_and_labels, len);
+    (void)w;
+    close(in_pipe[1]);
+    char buf[256] = {0};
+    ssize_t r = read(out_pipe[0], buf, sizeof(buf) - 1);
+    close(out_pipe[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (r <= 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return -1;
+    int chosen_id = -1;
+    if (sscanf(buf, "%d:", &chosen_id) == 1) return chosen_id;
+    return -1;
+}
+
+static void on_layout_reply(DBusPendingCall *pc, void *user_data) {
+    struct sni_req_ctx *ctx = user_data;
+    struct cruor_sni *sni = ctx->sni;
+    DBusMessage *reply = dbus_pending_call_steal_reply(pc);
+    dbus_pending_call_unref(pc);
+    if (!reply || dbus_message_get_type(reply) != DBUS_MESSAGE_TYPE_METHOD_RETURN) {
+        if (reply) dbus_message_unref(reply);
+        send_context_menu_fallback(sni, ctx->bus, ctx->path, ctx->click_x, ctx->click_y);
+        free(ctx);
+        return;
+    }
+
+    char menu_buf[4096] = {0};
+    size_t pos = 0;
+    DBusMessageIter iter, root_st, children, child_var, child_st, props, entry, val;
+    if (dbus_message_iter_init(reply, &iter)) {
+        if (dbus_message_iter_get_arg_type(&iter) == DBUS_TYPE_UINT32) {
+            dbus_message_iter_next(&iter);
+        }
+        if (dbus_message_iter_get_arg_type(&iter) == DBUS_TYPE_STRUCT) {
+            dbus_message_iter_recurse(&iter, &root_st);
+            dbus_message_iter_next(&root_st);
+            dbus_message_iter_next(&root_st);
+            if (dbus_message_iter_get_arg_type(&root_st) == DBUS_TYPE_ARRAY) {
+                dbus_message_iter_recurse(&root_st, &children);
+                while (dbus_message_iter_get_arg_type(&children) == DBUS_TYPE_VARIANT && pos < sizeof(menu_buf) - 128) {
+                    dbus_message_iter_recurse(&children, &child_var);
+                    if (dbus_message_iter_get_arg_type(&child_var) == DBUS_TYPE_STRUCT) {
+                        dbus_message_iter_recurse(&child_var, &child_st);
+                        dbus_int32_t cid = 0;
+                        dbus_bool_t enabled = TRUE;
+                        dbus_bool_t visible = TRUE;
+                        char lbl[96] = {0};
+                        if (dbus_message_iter_get_arg_type(&child_st) == DBUS_TYPE_INT32) {
+                            dbus_message_iter_get_basic(&child_st, &cid);
+                            dbus_message_iter_next(&child_st);
+                        }
+                        if (dbus_message_iter_get_arg_type(&child_st) == DBUS_TYPE_ARRAY) {
+                            dbus_message_iter_recurse(&child_st, &props);
+                            while (dbus_message_iter_get_arg_type(&props) == DBUS_TYPE_DICT_ENTRY) {
+                                dbus_message_iter_recurse(&props, &entry);
+                                const char *pk = NULL;
+                                if (dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_STRING) {
+                                    dbus_message_iter_get_basic(&entry, &pk);
+                                    dbus_message_iter_next(&entry);
+                                    if (pk && dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_VARIANT) {
+                                        dbus_message_iter_recurse(&entry, &val);
+                                        if (strcmp(pk, "label") == 0 && dbus_message_iter_get_arg_type(&val) == DBUS_TYPE_STRING) {
+                                            const char *lv = NULL;
+                                            dbus_message_iter_get_basic(&val, &lv);
+                                            if (lv) {
+                                                size_t li = 0;
+                                                for (size_t k = 0; lv[k] && li < sizeof(lbl) - 1; k++) {
+                                                    if (lv[k] != '_') lbl[li++] = lv[k];
+                                                }
+                                                lbl[li] = '\0';
+                                            }
+                                        } else if (strcmp(pk, "enabled") == 0 && dbus_message_iter_get_arg_type(&val) == DBUS_TYPE_BOOLEAN) {
+                                            dbus_message_iter_get_basic(&val, &enabled);
+                                        } else if (strcmp(pk, "visible") == 0 && dbus_message_iter_get_arg_type(&val) == DBUS_TYPE_BOOLEAN) {
+                                            dbus_message_iter_get_basic(&val, &visible);
+                                        }
+                                    }
+                                }
+                                dbus_message_iter_next(&props);
+                            }
+                        }
+                        if (visible && enabled && lbl[0]) {
+                            pos += (size_t)snprintf(menu_buf + pos, sizeof(menu_buf) - pos, "%d: %s\n", (int)cid, lbl);
+                        }
+                    }
+                    dbus_message_iter_next(&children);
+                }
+            }
+        }
+    }
+    dbus_message_unref(reply);
+
+    if (pos > 0) {
+        int chosen = run_fuzzel_menu(menu_buf);
+        if (chosen >= 0) send_menu_event(sni, ctx->bus, ctx->menu_path, chosen);
+    } else {
+        send_context_menu_fallback(sni, ctx->bus, ctx->path, ctx->click_x, ctx->click_y);
+    }
+    free(ctx);
+}
+
 static DBusHandlerResult watcher_filter(DBusConnection *conn, DBusMessage *msg, void *data) {
     struct cruor_sni *sni = data;
     if (dbus_message_is_signal(msg, "org.freedesktop.DBus", "NameOwnerChanged")) {
@@ -188,10 +541,17 @@ static DBusHandlerResult watcher_filter(DBusConnection *conn, DBusMessage *msg, 
                                   DBUS_TYPE_STRING, &old_own,
                                   DBUS_TYPE_STRING, &new_own,
                                   DBUS_TYPE_INVALID)) {
-            if (name && old_own && *old_own && (!new_own || !*new_own)) {
-                remove_by_bus(sni, name);
+            if ((!new_own || !*new_own) && ((name && *name) || (old_own && *old_own))) {
+                remove_by_name_or_owner(sni, name, old_own);
             }
         }
+        return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+    }
+
+    if (dbus_message_is_signal(msg, ITEM_IFACE, "NewIcon") ||
+        dbus_message_is_signal(msg, ITEM_IFACE, "NewTitle") ||
+        dbus_message_is_signal(msg, ITEM_IFACE, "NewStatus")) {
+        refresh_by_sender(sni, dbus_message_get_sender(msg));
         return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
     }
 
@@ -317,6 +677,7 @@ struct cruor_sni *cruor_sni_init(void) {
     dbus_connection_get_unix_fd(conn, &sni->fd);
     dbus_connection_add_filter(conn, watcher_filter, sni, NULL);
     dbus_bus_add_match(conn, "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged'", NULL);
+    dbus_bus_add_match(conn, "type='signal',interface='org.kde.StatusNotifierItem'", NULL);
     dbus_connection_flush(conn);
     return sni;
 }
@@ -337,13 +698,18 @@ int cruor_sni_fd(struct cruor_sni *sni) {
 bool cruor_sni_dispatch(struct cruor_sni *sni) {
     if (!sni || !sni->conn) return false;
     sni->dirty = false;
-    while (dbus_connection_read_write_dispatch(sni->conn, 0) && dbus_connection_get_dispatch_status(sni->conn) == DBUS_DISPATCH_DATA_REMAINS) {}
+    dbus_connection_read_write(sni->conn, 0);
+    while (dbus_connection_dispatch(sni->conn) == DBUS_DISPATCH_DATA_REMAINS) {}
     dbus_connection_flush(sni->conn);
     return sni->dirty;
 }
 
 int cruor_sni_count(struct cruor_sni *sni) {
     return sni ? sni->n_items : 0;
+}
+
+unsigned cruor_sni_rev(struct cruor_sni *sni) {
+    return sni ? sni->rev : 0;
 }
 
 const struct cruor_sni_item *cruor_sni_get(struct cruor_sni *sni, int idx) {
@@ -354,8 +720,45 @@ const struct cruor_sni_item *cruor_sni_get(struct cruor_sni *sni, int idx) {
 void cruor_sni_activate(struct cruor_sni *sni, int idx, int x, int y, bool menu) {
     const struct cruor_sni_item *it = cruor_sni_get(sni, idx);
     if (!it) return;
-    const char *method = menu ? "ContextMenu" : "Activate";
-    DBusMessage *msg = dbus_message_new_method_call(it->bus, it->path, ITEM_IFACE, method);
+    if (menu && it->menu_path[0]) {
+        DBusMessage *msg = dbus_message_new_method_call(it->bus, it->menu_path, MENU_IFACE, "GetLayout");
+        if (msg) {
+            dbus_int32_t parent_id = 0;
+            dbus_int32_t depth = 1;
+            const char *prop_arr[3] = {"label", "enabled", "visible"};
+            const char **pp = prop_arr;
+            dbus_message_append_args(msg,
+                                     DBUS_TYPE_INT32, &parent_id,
+                                     DBUS_TYPE_INT32, &depth,
+                                     DBUS_TYPE_ARRAY, DBUS_TYPE_STRING, &pp, 3,
+                                     DBUS_TYPE_INVALID);
+            DBusPendingCall *pc = NULL;
+            if (dbus_connection_send_with_reply(sni->conn, msg, &pc, 1500) && pc) {
+                dbus_message_unref(msg);
+                struct sni_req_ctx *ctx = calloc(1, sizeof(*ctx));
+                if (ctx) {
+                    ctx->sni = sni;
+                    snprintf(ctx->bus, sizeof(ctx->bus), "%s", it->bus);
+                    snprintf(ctx->path, sizeof(ctx->path), "%s", it->path);
+                    snprintf(ctx->menu_path, sizeof(ctx->menu_path), "%s", it->menu_path);
+                    ctx->click_x = x;
+                    ctx->click_y = y;
+                    dbus_pending_call_set_notify(pc, on_layout_reply, ctx, NULL);
+                    dbus_connection_flush(sni->conn);
+                    return;
+                }
+                dbus_pending_call_cancel(pc);
+                dbus_pending_call_unref(pc);
+            } else {
+                dbus_message_unref(msg);
+            }
+        }
+    }
+    if (menu) {
+        send_context_menu_fallback(sni, it->bus, it->path, x, y);
+        return;
+    }
+    DBusMessage *msg = dbus_message_new_method_call(it->bus, it->path, ITEM_IFACE, "Activate");
     if (!msg) return;
     dbus_int32_t dx = x, dy = y;
     dbus_message_append_args(msg, DBUS_TYPE_INT32, &dx, DBUS_TYPE_INT32, &dy, DBUS_TYPE_INVALID);
@@ -371,6 +774,7 @@ void cruor_sni_destroy(struct cruor_sni *sni) { (void)sni; }
 int cruor_sni_fd(struct cruor_sni *sni) { (void)sni; return -1; }
 bool cruor_sni_dispatch(struct cruor_sni *sni) { (void)sni; return false; }
 int cruor_sni_count(struct cruor_sni *sni) { (void)sni; return 0; }
+unsigned cruor_sni_rev(struct cruor_sni *sni) { (void)sni; return 0; }
 const struct cruor_sni_item *cruor_sni_get(struct cruor_sni *sni, int idx) { (void)sni; (void)idx; return NULL; }
 void cruor_sni_activate(struct cruor_sni *sni, int idx, int x, int y, bool menu) {
     (void)sni; (void)idx; (void)x; (void)y; (void)menu;

@@ -32,4 +32,7 @@ if command -v wireplumber >/dev/null 2>&1; then
 fi
 
 STARTUP='sh -c "if command -v dbus-update-activation-environment >/dev/null 2>&1; then dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE QT_QPA_PLATFORMTHEME >/dev/null 2>&1 || true; fi; if command -v mako >/dev/null 2>&1; then (setsid mako >/dev/null 2>&1 </dev/null &); fi; exec /usr/bin/cruorbar"'
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+    exec dbus-run-session -- /usr/bin/cruorwm -s "$STARTUP"
+fi
 exec /usr/bin/cruorwm -s "$STARTUP"

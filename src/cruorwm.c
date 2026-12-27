@@ -279,6 +279,8 @@ struct cruor_server {
     struct wlr_buffer *wallpaper_buf;
     int wallpaper_w, wallpaper_h;
     char wallpaper_path[256];
+    time_t wallpaper_mtime;
+    off_t wallpaper_size;
 
     struct wlr_xdg_shell *xdg_shell;
     struct wl_listener new_xdg_toplevel;
@@ -533,8 +535,20 @@ static void apply_wallpaper_to_output(struct cruor_output *out) {
 }
 
 static void reload_wallpaper(struct cruor_server *server) {
-    if (strcmp(server->wallpaper_path, server->theme.wallpaper) == 0) return;
+    struct stat sb;
+    time_t mtime = 0;
+    off_t fsize = 0;
+    if (server->theme.wallpaper[0] && stat(server->theme.wallpaper, &sb) == 0) {
+        mtime = sb.st_mtime;
+        fsize = sb.st_size;
+    }
+    if (strcmp(server->wallpaper_path, server->theme.wallpaper) == 0 &&
+        server->wallpaper_mtime == mtime && server->wallpaper_size == fsize) {
+        return;
+    }
     snprintf(server->wallpaper_path, sizeof(server->wallpaper_path), "%s", server->theme.wallpaper);
+    server->wallpaper_mtime = mtime;
+    server->wallpaper_size = fsize;
     if (server->wallpaper_buf) {
         wlr_buffer_drop(server->wallpaper_buf);
         server->wallpaper_buf = NULL;
@@ -754,8 +768,13 @@ static void swallow_view(struct cruor_view *parent, struct cruor_view *child) {
     child->output = parent->output;
     child->workspace = parent->workspace;
     child->floating = parent->floating;
+    if (parent->floating) {
+        child->float_geom = parent->float_geom;
+    }
     if (parent->tree) wlr_scene_node_set_enabled(&parent->tree->node, false);
-    if (!child->floating && child->output) {
+    if (child->floating) {
+        wlr_scene_node_reparent(&child->tree->node, child->server->float_tree);
+    } else if (child->output) {
         wlr_scene_node_reparent(&child->tree->node, child->output->ws_trees[child->workspace]);
     }
 }
@@ -1486,8 +1505,38 @@ static void arrange_output_views(struct cruor_output *out) {
         if (off > max_off) off = max_off;
         out->scroll_offset[out->current_ws] = off;
         for (int i = 0; i < n_tiled; i++) {
+            struct cruor_view *tv = tiled[i];
             int x = ux + i * (col_w + gap) - off;
-            view_configure_geom(tiled[i], x, uy, col_w, uh);
+            int vis_x0 = x < area.x ? area.x : x;
+            int vis_x1 = (x + col_w) > (area.x + area.width) ? (area.x + area.width) : (x + col_w);
+            if (vis_x1 <= vis_x0) {
+                wlr_scene_node_set_enabled(&tv->tree->node, false);
+                continue;
+            }
+            wlr_scene_node_set_enabled(&tv->tree->node, true);
+            view_configure_geom(tv, x, uy, col_w, uh);
+            if (vis_x0 > x || vis_x1 < x + col_w) {
+                int bw = tv->border[0]->node.enabled ? server->theme.border_width : 0;
+                int clip_x = vis_x0 - (x + bw);
+                if (clip_x < 0) clip_x = 0;
+                int clip_r = vis_x1 - (x + bw);
+                int clip_w = clip_r - clip_x;
+                if (clip_w < 0) clip_w = 0;
+                int clip_h = uh - 2 * bw;
+                if (clip_h < 1) clip_h = 1;
+                if (tv->content) {
+                    struct wlr_box clip = {clip_x, 0, clip_w, clip_h};
+                    wlr_scene_subsurface_tree_set_clip(&tv->content->node, &clip);
+                }
+                if (bw > 0) {
+                    wlr_scene_node_set_position(&tv->border[0]->node, vis_x0 - x, 0);
+                    wlr_scene_rect_set_size(tv->border[0], vis_x1 - vis_x0, bw);
+                    wlr_scene_node_set_position(&tv->border[1]->node, vis_x0 - x, uh - bw);
+                    wlr_scene_rect_set_size(tv->border[1], vis_x1 - vis_x0, bw);
+                    wlr_scene_node_set_enabled(&tv->border[2]->node, vis_x0 == x);
+                    wlr_scene_node_set_enabled(&tv->border[3]->node, vis_x1 == x + col_w);
+                }
+            }
         }
         return;
     }
@@ -1673,7 +1722,16 @@ static void toggle_scratchpad(struct cruor_server *server, const char *raw_name)
             server->active_scratch[0] = '\0';
         } else {
             snprintf(server->active_scratch, sizeof(server->active_scratch), "%s", name);
-            scratch->output = out;
+            if (scratch->output != out) {
+                if (scratch->foreign && scratch->output && scratch->output->wlr_output) {
+                    wlr_foreign_toplevel_handle_v1_output_leave(scratch->foreign, scratch->output->wlr_output);
+                }
+                scratch->output = out;
+                if (scratch->foreign && out->wlr_output) {
+                    wlr_foreign_toplevel_handle_v1_output_enter(scratch->foreign, out->wlr_output);
+                }
+                notify_view_scale(scratch);
+            }
         }
         sync_output_visibility(out);
         if (!showing_this) {
@@ -2086,7 +2144,8 @@ static void desktop_at(struct cruor_server *server, double lx, double ly,
     *out_view = NULL;
     *out_layer = NULL;
     *out_surface = NULL;
-    struct wlr_scene_node *node = wlr_scene_node_at(&server->scene->tree.node, lx, ly, sx, sy);
+    struct wlr_scene_node *root = server->locked ? &server->lock_tree->node : &server->scene->tree.node;
+    struct wlr_scene_node *node = wlr_scene_node_at(root, lx, ly, sx, sy);
     if (!node) return;
     if (node->type == WLR_SCENE_NODE_BUFFER) {
         struct wlr_scene_buffer *buf = wlr_scene_buffer_from_node(node);
@@ -2369,6 +2428,10 @@ static void handle_xdg_activation_req(struct wl_listener *listener, void *data) 
 static void ti_handle_enable(struct wl_listener *listener, void *data) {
     (void)data;
     struct cruor_text_input *ti = wl_container_of(listener, ti, enable);
+    if (!ti->ti->focused_surface ||
+        ti->ti->focused_surface != ti->server->seat->keyboard_state.focused_surface) {
+        return;
+    }
     ti->server->active_ti = ti;
     if (ti->server->active_im) {
         wlr_input_method_v2_send_activate(ti->server->active_im);
@@ -2620,6 +2683,8 @@ static void output_request_state(struct wl_listener *listener, void *data) {
     update_output_manager_config(out->server);
 }
 
+static void maybe_send_locked(struct cruor_server *server);
+
 static void output_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct cruor_output *out = wl_container_of(listener, out, destroy);
@@ -2633,9 +2698,18 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     struct cruor_view *v;
     wl_list_for_each(v, &server->views, link) {
         if (v->output == out) {
+            if (v->foreign && out->wlr_output) {
+                wlr_foreign_toplevel_handle_v1_output_leave(v->foreign, out->wlr_output);
+            }
             v->output = fallback;
-            if (fallback && !v->floating && !v->sticky && !v->scratchpad) {
-                wlr_scene_node_reparent(&v->tree->node, fallback->ws_trees[v->workspace]);
+            if (fallback) {
+                if (!v->floating && !v->sticky && !v->scratchpad) {
+                    wlr_scene_node_reparent(&v->tree->node, fallback->ws_trees[v->workspace]);
+                }
+                if (v->foreign && fallback->wlr_output) {
+                    wlr_foreign_toplevel_handle_v1_output_enter(v->foreign, fallback->wlr_output);
+                }
+                notify_view_scale(v);
             }
         }
     }
@@ -2649,6 +2723,7 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     free(out);
     if (fallback) arrange_output_views(fallback);
     if (server->output_mgr) update_output_manager_config(server);
+    maybe_send_locked(server);
 }
 
 static void server_new_output(struct wl_listener *listener, void *data) {
@@ -2713,8 +2788,41 @@ static void server_new_output(struct wl_listener *listener, void *data) {
     wlr_output_effective_resolution(wlr_out, &ow, &oh);
     out->bg_rect = wlr_scene_rect_create(server->bg_tree, ow, oh, (const float *)&server->col_bg);
     out->usable_area = (struct wlr_box){0, 0, ow, oh};
+
+    struct cruor_view *v;
+    wl_list_for_each(v, &server->views, link) {
+        if (!v->output) {
+            v->output = out;
+            if (!v->floating && !v->sticky && !v->scratchpad && v->workspace >= 0 && v->workspace < NUM_WORKSPACES) {
+                wlr_scene_node_reparent(&v->tree->node, out->ws_trees[v->workspace]);
+            }
+            if (v->foreign && out->wlr_output) {
+                wlr_foreign_toplevel_handle_v1_output_enter(v->foreign, out->wlr_output);
+            }
+            notify_view_scale(v);
+        }
+    }
+
     arrange_output(out);
     update_output_manager_config(server);
+}
+
+static void maybe_send_locked(struct cruor_server *server) {
+    if (!server->cur_lock || server->lock_sent) return;
+    struct cruor_output *out;
+    wl_list_for_each(out, &server->outputs, link) {
+        bool covered = false;
+        struct cruor_lock_surface *ls;
+        wl_list_for_each(ls, &server->lock_surfaces, link) {
+            if (ls->lock_surface->output == out->wlr_output && ls->lock_surface->surface->mapped) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) return;
+    }
+    server->lock_sent = true;
+    wlr_session_lock_v1_send_locked(server->cur_lock);
 }
 
 static void lock_surface_commit(struct wl_listener *listener, void *data) {
@@ -2722,16 +2830,15 @@ static void lock_surface_commit(struct wl_listener *listener, void *data) {
     struct cruor_lock_surface *ls = wl_container_of(listener, ls, commit);
     struct cruor_server *server = ls->server;
     if (!server->cur_lock || !ls->lock_surface->surface->mapped) return;
-    if (!server->lock_sent) {
-        server->lock_sent = true;
-        wlr_session_lock_v1_send_locked(server->cur_lock);
-    }
+    maybe_send_locked(server);
     if (!ls->focused) {
         ls->focused = true;
-        struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
-        if (kb) {
-            wlr_seat_keyboard_notify_enter(server->seat, ls->lock_surface->surface,
-                kb->keycodes, kb->num_keycodes, &kb->modifiers);
+        if (!server->seat->keyboard_state.focused_surface) {
+            struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
+            if (kb) {
+                wlr_seat_keyboard_notify_enter(server->seat, ls->lock_surface->surface,
+                    kb->keycodes, kb->num_keycodes, &kb->modifiers);
+            }
         }
     }
 }
@@ -2819,10 +2926,7 @@ static void server_new_lock(struct wl_listener *listener, void *data) {
     wl_signal_add(&lock->events.unlock, &server->lock_unlock);
     server->lock_destroy.notify = handle_lock_destroy;
     wl_signal_add(&lock->events.destroy, &server->lock_destroy);
-    if (wl_list_empty(&server->outputs)) {
-        server->lock_sent = true;
-        wlr_session_lock_v1_send_locked(lock);
-    }
+    maybe_send_locked(server);
 }
 
 static struct cruor_view *create_view(struct cruor_server *server, struct cruor_output *out) {
@@ -3843,7 +3947,7 @@ int main(int argc, char *argv[]) {
     if (!wlr_backend_start(server.backend)) return 1;
 
     setenv("WAYLAND_DISPLAY", socket, 1);
-    wlr_log(WLR_INFO, "cruorwm 0.5.0 listening on WAYLAND_DISPLAY=%s", socket);
+    wlr_log(WLR_INFO, "cruorwm 0.5.1 listening on WAYLAND_DISPLAY=%s", socket);
     if (startup_cmd) spawn_cmd(&server, startup_cmd);
     for (int i = 0; i < server.config.n_exec_once; i++) {
         spawn_cmd(&server, server.config.exec_once[i]);

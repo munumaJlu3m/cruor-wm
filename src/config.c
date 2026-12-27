@@ -80,6 +80,7 @@ void cruor_config_defaults(struct cruor_config *cfg) {
     add_or_replace_bind(cfg, true, 0, XKB_KEY_t, CRUOR_ACT_EXEC, 0, "cruor-theme menu");
     add_or_replace_bind(cfg, true, 0, XKB_KEY_n, CRUOR_ACT_THEME_NEXT, 0, NULL);
     add_or_replace_bind(cfg, true, 0, XKB_KEY_p, CRUOR_ACT_EXEC, 0, "cruor-menu");
+    add_or_replace_bind(cfg, true, 0, XKB_KEY_F1, CRUOR_ACT_EXEC, 0, "cruor-shortcuts");
     add_or_replace_bind(cfg, true, WLR_MODIFIER_CTRL, XKB_KEY_l, CRUOR_ACT_EXEC, 0, "swaylock");
     add_or_replace_bind(cfg, false, 0, XKB_KEY_Print, CRUOR_ACT_EXEC, 0, "sh -c 'grim -g \"$(slurp)\" - | wl-copy'");
     add_or_replace_bind(cfg, false, WLR_MODIFIER_SHIFT, XKB_KEY_Print, CRUOR_ACT_EXEC, 0, "sh -c 'grim - | wl-copy'");

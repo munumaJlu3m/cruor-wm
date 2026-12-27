@@ -1,22 +1,23 @@
 # cruor-wm
 
-Minimal, low-RAM Wayland desktop environment built for **CruorLinux** (`C99` + `wlroots 0.20`, current release `v0.5.0`).
+Minimal, low-RAM Wayland desktop environment built for **CruorLinux** (`C99` + `wlroots 0.20`, current release `v0.5.1`).
 
 ![cruor-wm crimson-noir scrolling desktop](screens/desktop-crimson.png)
 
 ## Components
 
-- `cruorwm` — tiling & floating Wayland compositor (`v0.5.0`):
-  - True **per-output workspaces** (`1..6` per monitor) with working `output_move_next`
-  - Layouts: `tile`, `monocle`, `grid`, `center`, and niri-style horizontal **`scrolling`**
-  - **Overview / Alt-Tab switcher** (`Mod+o`), **named scratchpads** (`Mod+s`, `scratchpad <name>`), **window swallowing** (terminal hides behind `mpv`/`imv`/`swayimg`/`zathura`), sticky windows, window/output rules, resize submap, and built-in **PNG wallpaper** rendering in `wlr_scene`
-  - Protocols: `XWayland`, `ext-session-lock-v1` (deferred `locked` until first committed lock frame), `wlr-screencopy-v1`, `wlr-data-control-v1`/`ext-data-control-v1`, `primary-selection`, `xdg-activation-v1`, `fractional-scale-v1` + `viewporter`, `text-input-v3` + `input-method-v2`, `cursor-shape-v1`, `xdg-toplevel-icon-v1`, `wlr-foreign-toplevel-management-v1`, `ext-workspace-v1`, `wlr-virtual-pointer-v1`, `wlr-virtual-keyboard-v1`, `xdg-output`, `output-management`, `pointer-constraints` (with `CONFINE` clamping and focus/workspace/lock deactivation), `relative-pointer`, `idle-notify`/`idle-inhibit`, `gamma-control`, `linux-drm-syncobj`, `tearing-control`
+- `cruorwm` — tiling & floating Wayland compositor (`v0.5.1`):
+  - True **per-output workspaces** (`1..6` per monitor) with working `output_move_next`, orphan window adoption on monitor replug, and `foreign-toplevel`/`fractional-scale` sync on output moves and scratchpad transfers
+  - Layouts: `tile`, `monocle`, `grid`, `center`, and niri-style horizontal **`scrolling`** (clipped to monitor `usable_area`)
+  - **Overview / Alt-Tab switcher** (`Mod+o`), **named scratchpads** (`Mod+s`, `scratchpad <name>`), **window swallowing** (preserves floating geometry when swallowing floating terminals), sticky windows, window/output rules, resize submap, and built-in **PNG wallpaper** rendering in `wlr_scene` (`stat()` mtime/size reload)
+  - Protocols: `XWayland`, `ext-session-lock-v1` (`locked` sent only after all outputs map lock frames; pointer hit-testing restricted to lock tree while locked), `wlr-screencopy-v1`, `wlr-data-control-v1`/`ext-data-control-v1`, `primary-selection`, `xdg-activation-v1`, `fractional-scale-v1` + `viewporter`, `text-input-v3` + `input-method-v2` (with focused-surface enable guard), `cursor-shape-v1`, `xdg-toplevel-icon-v1`, `wlr-foreign-toplevel-management-v1`, `ext-workspace-v1`, `wlr-virtual-pointer-v1`, `wlr-virtual-keyboard-v1`, `xdg-output`, `output-management`, `pointer-constraints` (with `CONFINE` clamping and focus/workspace/lock deactivation), `relative-pointer`, `idle-notify`/`idle-inhibit`, `gamma-control`, `linux-drm-syncobj`, `tearing-control`
   - Authenticated UNIX socket IPC (`cruorctl`), clean `SIGTERM` shutdown including XWayland listener teardown
 - `cruorbar` — double-buffered Wayland SHM + Cairo/Pango bar:
   - Plain `APPS` trigger (no box highlight), workspaces `1..6` with urgent indicators and scroll switching, active window bottom underline, `[scrolling]` / `[OVERVIEW]` / `[RESIZE]` mode badges, live `bar_position` recreation on reload
-  - Real modular segments: `tray` (compact D-Bus `StatusNotifierItem` watcher), `gpu` (interactive `doas -n` / terminal askpass fallback), `net`/`wifi`, `bt`, `dnd`, `vol` (`wpctl` click mute + scroll adjust), `kb`, `bat`, `temp`, `mpris`, `cpu`, `ram`, `clock`
+  - Real modular segments: `tray` (async D-Bus `StatusNotifierItem` watcher with unique owner tracking, `StatusNotifierItemUnregistered`, `NewIcon`/`NewTitle`/`NewStatus`, `IconName` PNG lookup, `com.canonical.dbusmenu` menu via `fuzzel`, overflow guards, and revision-based redraw), `gpu` (interactive `doas -n` / terminal askpass fallback), `net`/`wifi`, `bt`, `dnd` (`do-not-disturb`), `vol` (`wpctl` click mute + scroll adjust), `kb`, `bat`, `temp`, `mpris`, `cpu`, `ram`, `clock`
 - `cruorctl` — lightweight IPC CLI (`ws`, `layout`, `overview`, `scroll left|right`, `scratchpad [name]`, `move_output`, `focus`, `resize`, `osd`, `outputs`, `clients`, `state`, `kb_next`, `subscribe`, `reload`, `quit`)
-- `cruor-theme` — switches `cruorwm`, `cruorbar`, `labwc`, `foot`, `fuzzel`, `mako`, `swaylock`, `btop`, **GTK3/GTK4 `gtk.css`**, **Qt5ct/Qt6ct color schemes**, **`ly` & `Limine` snippets** (`--system`), TTY ANSI palette, and `fastfetch` across 5 built-in dark palettes (`crimson-noir`, `forest-abyss`, `midnight-slate`, `amber-ember`, `plum-obsidian`) plus user themes via `new <name>` and `import-base16 <file>`
+- `cruor-theme` — switches `cruorwm`, `cruorbar`, `labwc`, `foot`, `fuzzel`, `mako` (with `[mode=do-not-disturb]`), `swaylock`, `btop`, **GTK3/GTK4 `gtk.css`**, **Qt5ct/Qt6ct color schemes**, full 16-color TTY ANSI palette (`P0..PF`), `Limine` snippet, and `fastfetch` across 5 built-in dark palettes (`crimson-noir`, `forest-abyss`, `midnight-slate`, `amber-ember`, `plum-obsidian`) plus user themes via `new <name>` and `import-base16 <file>` (`--system` leaves `ly 0.6.0` numeric palette indices intact)
+- `cruor-wm-session` — automatically wraps launch in `dbus-run-session` when started directly from a TTY without `DBUS_SESSION_BUS_ADDRESS`
 - `cruor-browser` — launches `$BROWSER` or the first installed browser (`firefox`, `ungoogled-chromium`, `chromium`, `epiphany`)
 - `fastfetch` ASCII spire logo installed to `/usr/share/cruor-wm/fastfetch/logo.txt`
 
@@ -64,6 +65,7 @@ Default bindings (`Mod` = `Alt` or `Super`, unified between keyboard and pointer
 
 | Key | Action |
 |---|---|
+| `Mod + F1` | Keybinding cheat-sheet (`cruor-shortcuts`) |
 | `Mod + Return` | Open `foot` terminal |
 | `Mod + Shift + Return` | Promote window to master |
 | `Mod + f` / `Mod + p` | App launcher (`fuzzel`) / system hub (`cruor-menu`) |
