@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Cruor Shortcuts
+Comment=View active cruorwm keybindings
+Exec=cruor-shortcuts
+Icon=input-keyboard
+Terminal=false
+Type=Application
+Categories=Utility;Settings;

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Cruor Settings
+Comment=Configure cruorwm display, theme, keyboard, and modules
+Exec=foot -a cruor-settings -T "Cruor Settings" -e cruor-settings
+Icon=video-display
+Terminal=false
+Type=Application
+Categories=Settings;System;

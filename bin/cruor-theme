@@ -37,20 +37,175 @@ list_themes() {
         for f in "$dir"/*.conf; do
             [ -f "$f" ] || continue
             nm="$(basename "$f" .conf)"
-            case " $seen " in
-                *" $nm "*) ;;
-                *) seen="$seen $nm"; printf '%s\n' "$nm" ;;
+            case "$seen" in
+                *"|${nm}|"*) ;;
+                *) seen="${seen}|${nm}|"; printf '%s\n' "$nm" ;;
             esac
         done
     done
 }
 
+norm_hex_parts() {
+    raw="$(printf '%s' "${1#\#}" | tr '[:upper:]' '[:lower:]')"
+    case "$raw" in
+        ''|*[!0-9a-f]*)
+            NH_RGB="000000"
+            NH_A=""
+            return 0
+            ;;
+    esac
+    case "${#raw}" in
+        3)
+            r="${raw%??}"
+            b="${raw#??}"
+            tmp="${raw#?}"
+            g="${tmp%?}"
+            NH_RGB="${r}${r}${g}${g}${b}${b}"
+            NH_A=""
+            ;;
+        4)
+            r="${raw%???}"
+            g="${raw#?}"
+            g="${g%??}"
+            b="${raw#??}"
+            b="${b%?}"
+            a="${raw#???}"
+            NH_RGB="${r}${r}${g}${g}${b}${b}"
+            NH_A="${a}${a}"
+            ;;
+        6)
+            NH_RGB="$raw"
+            NH_A=""
+            ;;
+        8)
+            NH_RGB="${raw%??}"
+            NH_A="${raw#??????}"
+            ;;
+        *)
+            NH_RGB="000000"
+            NH_A=""
+            ;;
+    esac
+}
+
 hex_to_argb_ff() {
-    printf '#ff%s' "${1#\#}"
+    norm_hex_parts "$1"
+    printf '#%s%s' "${NH_A:-ff}" "$NH_RGB"
 }
 
 hex_no_hash() {
-    printf '%s' "${1#\#}"
+    norm_hex_parts "$1"
+    printf '%s' "$NH_RGB"
+}
+
+hex_to_rgba_no_hash() {
+    norm_hex_parts "$1"
+    printf '%s%s' "$NH_RGB" "${NH_A:-${2:-ff}}"
+}
+
+hex_to_mako() {
+    norm_hex_parts "$1"
+    printf '#%s%s' "$NH_RGB" "${NH_A:-${2:-}}"
+}
+
+upsert_ini_keys() {
+    prune_sec=""
+    case "${1:-}" in
+        --prune-sec=*)
+            prune_sec="${1#--prune-sec=}"
+            shift
+            ;;
+    esac
+    file="$1"
+    section="$2"
+    shift 2
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$prune_sec" "$file" "$section" "$@" <<'PY'
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+prune_sec = sys.argv[1]
+path = Path(sys.argv[2])
+target_sec = sys.argv[3]
+pairs = []
+for item in sys.argv[4:]:
+    k, v = item.split("=", 1)
+    pairs.append((k, v))
+want = dict(pairs)
+
+path.parent.mkdir(parents=True, exist_ok=True)
+lines = path.read_text(encoding="utf-8", errors="ignore").splitlines() if path.is_file() else []
+
+out = []
+cur_sec = ""
+seen_sec = (target_sec == "")
+flushed_global = False
+updated = set()
+
+def flush_missing():
+    for k, v in pairs:
+        if k not in updated:
+            out.append(f"{k}={v}")
+            updated.add(k)
+
+for ln in lines:
+    s = ln.strip()
+    if s.startswith("[") and s.endswith("]"):
+        if target_sec == "" and not flushed_global:
+            flush_missing()
+            flushed_global = True
+        elif cur_sec == target_sec and target_sec != "":
+            flush_missing()
+        cur_sec = s[1:-1].strip()
+        if cur_sec == target_sec:
+            seen_sec = True
+        out.append(ln)
+        continue
+    if cur_sec == target_sec and s and not s.startswith("#") and "=" in s:
+        k = s.split("=", 1)[0].strip()
+        if k in want:
+            if k not in updated:
+                out.append(f"{k}={want[k]}")
+                updated.add(k)
+            continue
+    elif prune_sec and cur_sec == prune_sec and s and not s.startswith("#") and "=" in s:
+        k = s.split("=", 1)[0].strip()
+        if k in want:
+            continue
+    out.append(ln)
+
+if target_sec == "":
+    if not flushed_global:
+        flush_missing()
+elif seen_sec and cur_sec == target_sec:
+    flush_missing()
+elif not seen_sec:
+    if out and out[-1].strip():
+        out.append("")
+    out.append(f"[{target_sec}]")
+    flush_missing()
+
+fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+    os.replace(tmp, path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+        return 0
+    fi
+    mkdir -p "$(dirname "$file")"
+    {
+        [ -n "$section" ] && printf '[%s]\n' "$section"
+        for kv in "$@"; do printf '%s\n' "$kv"; done
+    } > "$file"
 }
 
 write_qt_scheme() {
@@ -85,13 +240,16 @@ EOF
 
 write_gtk_css() {
     gdir="$1"
-    cat > "$gdir/settings.ini" <<EOF
+    mkdir -p "$gdir"
+    if [ ! -f "$gdir/settings.ini" ]; then
+        cat > "$gdir/settings.ini" <<EOF
 [Settings]
 gtk-application-prefer-dark-theme=1
 gtk-font-name=DejaVu Sans 10
 gtk-cursor-theme-size=24
 EOF
-    cat > "$gdir/gtk.css" <<EOF
+    fi
+    cat > "$gdir/cruor-theme.css" <<EOF
 @define-color cruor_bg ${bg};
 @define-color cruor_bar ${bar_bg};
 @define-color cruor_surface ${surface};
@@ -179,6 +337,16 @@ tooltip, tooltip > * {
     border-radius: 0;
 }
 EOF
+    if [ ! -f "$gdir/gtk.css" ]; then
+        printf '@import url("cruor-theme.css");\n' > "$gdir/gtk.css"
+    elif ! grep -q 'cruor-theme\.css' "$gdir/gtk.css"; then
+        tmp_css="$gdir/.gtk.css.tmp.$$"
+        {
+            printf '@import url("cruor-theme.css");\n'
+            cat "$gdir/gtk.css"
+        } > "$tmp_css"
+        mv -f "$tmp_css" "$gdir/gtk.css"
+    fi
 }
 
 apply_theme() {
@@ -192,11 +360,11 @@ apply_theme() {
     fi
 
     bg=""; bar_bg=""; surface=""; border_active=""; border_inactive=""; accent=""; fg=""; fg_dim=""
-    wallpaper=""; gap=8; border_width=2; bar_height=28
+    gap=8; border_width=2; bar_height=28
     while IFS='=' read -r k v || [ -n "$k" ]; do
-        k="$(printf '%s' "$k" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        k="$(printf '%s' "$k" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
         case "$k" in ''|\#*) continue ;; esac
-        v="$(printf '%s' "$v" | sed 's/^[[:space:]]*//;s/[[:space:]]\{1,\}#.*$//;s/[[:space:]]*$//')"
+        v="$(printf '%s' "$v" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]\{1,\}#.*$//;s/[[:space:]]*$//')"
         [ -z "$k" ] && continue
         case "$k" in
             bg) bg="$v" ;;
@@ -207,7 +375,6 @@ apply_theme() {
             accent) accent="$v" ;;
             fg) fg="$v" ;;
             fg_dim) fg_dim="$v" ;;
-            wallpaper) wallpaper="$v" ;;
             gap) gap="$v" ;;
             border_width) border_width="$v" ;;
             bar_height) bar_height="$v" ;;
@@ -223,68 +390,84 @@ apply_theme() {
     b1="#e06c75"; b2="#8ec499"; b3="#e5ba78"; b4="#8ab0dc"; b5="#c196ca"; b6="#7ec7bf"
     case "$name" in
         crimson-noir) c1="#c74357"; b1="#e06073"; c4="#7d8fb3"; b4="#9db0d4" ;;
-        forest-abyss) c2="#5ca874"; b2="#7ec895"; c6="#54a8a2"; b6="#74c8c2" ;;
-        midnight-slate) c4="#5e8ec9"; b4="#82b0e8"; c6="#5ca8c2"; b6="#82c8df" ;;
+        sakura-dusk) c1="#d16686"; b1="#ea89a6"; c5="#bf78ad"; b5="#dc99cc" ;;
+        copper-rust) c1="#cc6440"; b1="#e68260"; c3="#d4934a"; b3="#ebb26c" ;;
         amber-ember) c3="#d99445"; b3="#f0b265"; c1="#cc5e45"; b1="#e67e66" ;;
+        gold-ochre) c3="#cca844"; b3="#e6c66a"; c2="#8fa85e"; b2="#aec77a" ;;
+        moss-olive) c2="#88a654"; b2="#a5c470"; c3="#bfa458"; b3="#dcc278" ;;
+        forest-abyss) c2="#5ca874"; b2="#7ec895"; c6="#54a8a2"; b6="#74c8c2" ;;
+        ocean-teal) c6="#49a89e"; b6="#6dc7be"; c2="#54a87e"; b2="#78c89f" ;;
+        arctic-cyan) c6="#52b0c7"; b6="#7acde0"; c4="#6298cc"; b4="#86b8e8" ;;
+        midnight-slate) c4="#5e8ec9"; b4="#82b0e8"; c6="#5ca8c2"; b6="#82c8df" ;;
+        cobalt-pulse) c4="#5580e0"; b4="#7da2f5"; c5="#8c78d4"; b5="#b09ef0" ;;
         plum-obsidian) c5="#b074c4"; b5="#ce96e0"; c1="#c45e88"; b1="#e082aa" ;;
+        orchid-night) c5="#c466ae"; b5="#df8ac9"; c1="#cc5a8a"; b1="#e680ab" ;;
+        graphite-mono) c1="#b86b72"; b1="#d48a90"; c2="#7fa886"; b2="#9fc4a6"; c3="#bfb07e"; b3="#d9cb9a"; c4="#7d96b3"; b4="#9db4cf"; c5="#a08cad"; b5="#beabd0"; c6="#7aa3a8"; b6="#9ac0c4" ;;
     esac
 
-    cat > "$FOOT_CFG/foot.ini" <<EOF
+    if [ ! -f "$FOOT_CFG/foot.ini" ]; then
+        cat > "$FOOT_CFG/foot.ini" <<EOF
 [main]
 font=DejaVu Sans Mono:size=10.5
 pad=10x10
-
-[colors-dark]
-background=$(hex_no_hash "$bg")
-foreground=$(hex_no_hash "$fg")
-regular0=$(hex_no_hash "$bar_bg")
-regular1=$(hex_no_hash "$c1")
-regular2=$(hex_no_hash "$c2")
-regular3=$(hex_no_hash "$c3")
-regular4=$(hex_no_hash "$c4")
-regular5=$(hex_no_hash "$c5")
-regular6=$(hex_no_hash "$c6")
-regular7=$(hex_no_hash "$fg")
-bright0=$(hex_no_hash "$fg_dim")
-bright1=$(hex_no_hash "$b1")
-bright2=$(hex_no_hash "$b2")
-bright3=$(hex_no_hash "$b3")
-bright4=$(hex_no_hash "$b4")
-bright5=$(hex_no_hash "$b5")
-bright6=$(hex_no_hash "$b6")
-bright7=$(hex_no_hash "$fg")
 EOF
+    fi
+    upsert_ini_keys "$FOOT_CFG/foot.ini" "colors-dark" \
+        "background=$(hex_no_hash "$bg")" \
+        "foreground=$(hex_no_hash "$fg")" \
+        "regular0=$(hex_no_hash "$bar_bg")" \
+        "regular1=$(hex_no_hash "$c1")" \
+        "regular2=$(hex_no_hash "$c2")" \
+        "regular3=$(hex_no_hash "$c3")" \
+        "regular4=$(hex_no_hash "$c4")" \
+        "regular5=$(hex_no_hash "$c5")" \
+        "regular6=$(hex_no_hash "$c6")" \
+        "regular7=$(hex_no_hash "$fg")" \
+        "bright0=$(hex_no_hash "$fg_dim")" \
+        "bright1=$(hex_no_hash "$b1")" \
+        "bright2=$(hex_no_hash "$b2")" \
+        "bright3=$(hex_no_hash "$b3")" \
+        "bright4=$(hex_no_hash "$b4")" \
+        "bright5=$(hex_no_hash "$b5")" \
+        "bright6=$(hex_no_hash "$b6")" \
+        "bright7=$(hex_no_hash "$fg")"
 
-    cat > "$FUZZEL_CFG/fuzzel.ini" <<EOF
+    if [ ! -f "$FUZZEL_CFG/fuzzel.ini" ]; then
+        cat > "$FUZZEL_CFG/fuzzel.ini" <<EOF
 [main]
 font=DejaVu Sans Mono:size=10.5
+icon-theme=Adwaita
 terminal=foot
 prompt="> "
-width=38
-lines=10
+width=48
+lines=14
 horizontal-pad=16
 vertical-pad=12
 inner-pad=6
-
-[colors]
-background=$(hex_no_hash "$bar_bg")f2
-text=$(hex_no_hash "$fg")ff
-match=$(hex_no_hash "$accent")ff
-selection=$(hex_no_hash "$surface")ff
-selection-text=$(hex_no_hash "$fg")ff
-selection-match=$(hex_no_hash "$accent")ff
-border=$(hex_no_hash "$border_active")ff
 
 [border]
 width=2
 radius=0
 EOF
+    fi
+    upsert_ini_keys "$FUZZEL_CFG/fuzzel.ini" "main" \
+        "icon-theme=Adwaita" \
+        "width=48"
+    upsert_ini_keys "$FUZZEL_CFG/fuzzel.ini" "colors" \
+        "background=$(hex_no_hash "$bar_bg")ff" \
+        "text=$(hex_to_rgba_no_hash "$fg" ff)" \
+        "prompt=$(hex_to_rgba_no_hash "$accent" ff)" \
+        "input=$(hex_to_rgba_no_hash "$fg" ff)" \
+        "placeholder=$(hex_to_rgba_no_hash "${fg_dim:-$fg}" ff)" \
+        "match=$(hex_to_rgba_no_hash "$accent" ff)" \
+        "selection=$(hex_no_hash "$border_inactive")ff" \
+        "selection-text=$(hex_to_rgba_no_hash "$fg" ff)" \
+        "selection-match=$(hex_to_rgba_no_hash "$accent" ff)" \
+        "border=$(hex_no_hash "$border_active")ff"
 
-    cat > "$MAKO_CFG/config" <<EOF
+    if [ ! -f "$MAKO_CFG/config" ]; then
+        cat > "$MAKO_CFG/config" <<EOF
 font=DejaVu Sans Mono 9.5
-background-color=${bar_bg}ee
-text-color=${fg}
-border-color=${border_active}
 border-size=2
 border-radius=0
 default-timeout=4000
@@ -294,20 +477,32 @@ padding=10
 [mode=do-not-disturb]
 invisible=1
 EOF
+    fi
+    upsert_ini_keys --prune-sec="mode=do-not-disturb" "$MAKO_CFG/config" "" \
+        "background-color=$(hex_to_mako "$bar_bg" ee)" \
+        "text-color=$(hex_to_mako "$fg")" \
+        "border-color=$(hex_to_mako "$border_active")"
 
-    cat > "$SWAYLOCK_CFG/config" <<EOF
-color=$(hex_no_hash "$bg")
-inside-color=$(hex_no_hash "$bar_bg")
-ring-color=$(hex_no_hash "$border_active")
-key-hl-color=$(hex_no_hash "$accent")
-bs-hl-color=$(hex_no_hash "$accent")
-text-color=$(hex_no_hash "$fg")
+    if [ ! -f "$SWAYLOCK_CFG/config" ]; then
+        cat > "$SWAYLOCK_CFG/config" <<EOF
 line-color=00000000
-separator-color=$(hex_no_hash "$surface")
 indicator-radius=80
 indicator-thickness=6
+indicator-idle-visible
 show-failed-attempts
 EOF
+    fi
+    if ! grep -q '^indicator-idle-visible$' "$SWAYLOCK_CFG/config"; then
+        printf 'indicator-idle-visible\n' >> "$SWAYLOCK_CFG/config"
+    fi
+    upsert_ini_keys "$SWAYLOCK_CFG/config" "" \
+        "color=$(hex_no_hash "$bg")" \
+        "inside-color=$(hex_to_rgba_no_hash "$bar_bg" ff)" \
+        "ring-color=$(hex_to_rgba_no_hash "$border_active" ff)" \
+        "key-hl-color=$(hex_to_rgba_no_hash "$accent" ff)" \
+        "bs-hl-color=$(hex_to_rgba_no_hash "$accent" ff)" \
+        "text-color=$(hex_to_rgba_no_hash "$fg" ff)" \
+        "separator-color=$(hex_to_rgba_no_hash "$surface" ff)"
 
     cat > "$BTOP_CFG/cruor.theme" <<EOF
 theme[main_bg]="${bg}"
@@ -344,7 +539,6 @@ EOF
     cat > "$WM_CFG/ly-theme.ini" <<EOF
 # CruorLinux ly palette reference (${name})
 # ly 0.6.0 (termbox_next) uses ANSI palette indices (0-15), not 24-bit hex.
-# Adjust /etc/ly/config.ini manually if needed (bg = 0, fg = 8).
 # Theme colors: bg=${bg} bar_bg=${bar_bg} surface=${surface} accent=${accent} fg=${fg}
 EOF
 
@@ -360,16 +554,18 @@ EOF
 
     if [ "$apply_sys" -eq 1 ] && [ "$(id -u)" -eq 0 ]; then
         if [ -f /etc/ly/config.ini ]; then
-            echo "Note: ly 0.6.0 uses numeric ANSI color indices; /etc/ly/config.ini left untouched." >&2
+            echo "ly 0.6.0: /etc/ly/config.ini left unchanged (ANSI indices only)." >&2
         fi
     fi
 
     ff_ansi="31"
     case "$name" in
-        forest-abyss) ff_ansi="32" ;;
-        midnight-slate) ff_ansi="34" ;;
-        amber-ember) ff_ansi="33" ;;
-        plum-obsidian) ff_ansi="35" ;;
+        forest-abyss|moss-olive) ff_ansi="32" ;;
+        midnight-slate|cobalt-pulse) ff_ansi="34" ;;
+        ocean-teal|arctic-cyan) ff_ansi="36" ;;
+        amber-ember|copper-rust|gold-ochre) ff_ansi="33" ;;
+        plum-obsidian|orchid-night|sakura-dusk) ff_ansi="35" ;;
+        graphite-mono) ff_ansi="37" ;;
         *) ff_ansi="31" ;;
     esac
 
@@ -410,115 +606,160 @@ EOF
 }
 EOF
 
-    cat > "$LABWC_CFG/themerc" <<EOF
+    cat > "$LABWC_CFG/themerc-override" <<EOF
 border.width: $border_width
 window.active.border.color: $border_active
 window.inactive.border.color: $border_inactive
+window.active.title.bg: solid flat
 window.active.title.bg.color: $bar_bg
+window.inactive.title.bg: solid flat
 window.inactive.title.bg.color: $bg
+window.active.label.bg: parentrelative
+window.inactive.label.bg: parentrelative
 window.active.label.text.color: $fg
 window.inactive.label.text.color: $fg_dim
+window.active.button.unpressed.bg: parentrelative
+window.inactive.button.unpressed.bg: parentrelative
+window.active.button.hover.bg: solid flat
+window.active.button.hover.bg.color: $surface
+window.inactive.button.hover.bg: solid flat
+window.inactive.button.hover.bg.color: $surface
 window.active.button.unpressed.image.color: $fg
 window.inactive.button.unpressed.image.color: $fg_dim
-window.button.width: 24
+window.active.button.hover.image.color: $accent
+window.inactive.button.hover.image.color: $fg
+window.active.client.color: $bg
+window.inactive.client.color: $bg
+window.active.handle.bg: solid flat
+window.active.handle.bg.color: $bar_bg
+window.inactive.handle.bg: solid flat
+window.inactive.handle.bg.color: $bg
+window.active.grip.bg: solid flat
+window.active.grip.bg.color: $border_active
+window.inactive.grip.bg: solid flat
+window.inactive.grip.bg.color: $border_inactive
+window.titlebar.padding.width: 8
+window.titlebar.padding.height: 4
+window.button.width: 26
 window.button.height: 24
 menu.border.width: 1
 menu.border.color: $border_active
+menu.items.bg: solid flat
 menu.items.bg.color: $bar_bg
 menu.items.text.color: $fg
+menu.items.active.bg: solid flat
 menu.items.active.bg.color: $surface
 menu.items.active.text.color: $accent
+menu.separator.color: $border_inactive
+menu.title.bg: solid flat
+menu.title.bg.color: $surface
+menu.title.text.color: $accent
+osd.bg: solid flat
 osd.bg.color: $bar_bg
+osd.border.width: 1
 osd.border.color: $border_active
 osd.label.text.color: $fg
 EOF
+    cp -f "$LABWC_CFG/themerc-override" "$LABWC_CFG/themerc"
 
-    sock="${CRUORWM_SOCK:-${XDG_RUNTIME_DIR:-/tmp/cruorwm-$(id -u)}/cruorwm.sock}"
-    if [ -S "$sock" ] && command -v cruorctl >/dev/null 2>&1; then
-        cruorctl reload >/dev/null 2>&1 || true
-    else
+    if [ "$apply_sys" -eq 0 ]; then
+        sock="${CRUORWM_SOCK:-${XDG_RUNTIME_DIR:-/tmp/cruorwm-$(id -u)}/cruorwm.sock}"
+        if [ -S "$sock" ] && command -v cruorctl >/dev/null 2>&1; then
+            cruorctl reload >/dev/null 2>&1 || pkill -HUP cruorwm 2>/dev/null || true
+        else
+            pkill -HUP cruorwm 2>/dev/null || true
+        fi
         pkill -USR1 cruorbar 2>/dev/null || true
-        pkill -HUP cruorwm 2>/dev/null || true
-    fi
-    if pgrep -x mako >/dev/null 2>&1 && command -v makoctl >/dev/null 2>&1; then
-        makoctl reload >/dev/null 2>&1 || true
-    fi
-    if pgrep -x labwc >/dev/null 2>&1; then
-        labwc --reconfigure 2>/dev/null || true
-    fi
-    if [ "${apply_sys}" -eq 0 ] && command -v python3 >/dev/null 2>&1; then
-        python3 - "$bg" "$fg" "$bar_bg" "$c1" "$c2" "$c3" "$c4" "$c5" "$c6" "$fg_dim" "$b1" "$b2" "$b3" "$b4" "$b5" "$b6" <<'PY' >/dev/null 2>&1 || true
-import os, sys
-from pathlib import Path
-bg, fg, c0, c1, c2, c3, c4, c5, c6, c8, c9, c10, c11, c12, c13, c14 = sys.argv[1:17]
-palette = [c0, c1, c2, c3, c4, c5, c6, fg, c8, c9, c10, c11, c12, c13, c14, fg]
-seq = f"\x1b]10;{fg}\x07\x1b]11;{bg}\x07" + "".join(f"\x1b]4;{i};{col}\x07" for i, col in enumerate(palette))
-data = seq.encode("ascii")
-uid = os.getuid()
-pts_dir = Path("/dev/pts")
-if pts_dir.is_dir():
-    for p in pts_dir.iterdir():
-        if not p.name.isdigit():
-            continue
-        try:
-            st = p.stat()
-            if st.st_uid != uid:
-                continue
-            fd = os.open(str(p), os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
-            try:
-                os.write(fd, data)
-            finally:
-                os.close(fd)
-        except OSError:
-            pass
-PY
+        if pgrep -x mako >/dev/null 2>&1 && command -v makoctl >/dev/null 2>&1; then
+            makoctl reload >/dev/null 2>&1 || true
+        fi
+        if pgrep -x labwc >/dev/null 2>&1; then
+            labwc --reconfigure 2>/dev/null || true
+        fi
     fi
 }
 
 import_base16() {
     yaml="$1"
     [ -f "$yaml" ] || { echo "File not found: $yaml" >&2; exit 1; }
-    b00=""; b01=""; b02=""; b03=""; b04=""; b05=""; b08=""; b0D=""; slug=""
-    while IFS=':' read -r k v || [ -n "$k" ]; do
-        k="$(printf '%s' "$k" | tr -d ' \t')"
-        v="$(printf '%s' "$v" | sed 's/^[[:space:]]*//;s/[[:space:]]*#.*$//;s/^"//;s/"$//;s/^'\''//;s/'\''$//;s/[[:space:]]*$//')"
-        case "$k" in
-            base00) b00="${v#\#}" ;;
-            base01) b01="${v#\#}" ;;
-            base02) b02="${v#\#}" ;;
-            base03) b03="${v#\#}" ;;
-            base04) b04="${v#\#}" ;;
-            base05) b05="${v#\#}" ;;
-            base08) b08="${v#\#}" ;;
-            base0D|base0d) b0D="${v#\#}" ;;
-            slug) slug="$v" ;;
-            scheme) [ -z "$slug" ] && slug="$v" ;;
-        esac
-    done < "$yaml"
-    [ -n "$b00" ] && [ -n "$b05" ] && [ -n "$b08" ] || {
-        echo "Invalid base16 file: missing base00/base05/base08" >&2
-        exit 1
-    }
-    [ -n "$slug" ] || slug="$(basename "$yaml" | sed 's/\.[^.]*$//')"
-    slug="$(printf '%s' "$slug" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g;s/--*/-/g;s/^-//;s/-$//')"
-    [ -n "$slug" ] || slug="base16-custom"
-    mkdir -p "$USER_THEME_DIR"
-    out="$USER_THEME_DIR/${slug}.conf"
-    cat > "$out" <<EOF
-name = ${slug}
-bg = #${b00}
-bar_bg = #${b01:-$b00}
-surface = #${b02:-$b01}
-border_active = #${b0D:-$b08}
-border_inactive = #${b03:-$b02}
-accent = #${b08}
-fg = #${b05}
-fg_dim = #${b04:-$b03}
-gap = 8
-border_width = 2
-bar_height = 28
-EOF
-    printf 'Imported %s -> %s\n' "$slug" "$out"
+    slug="$(python3 - "$yaml" "$USER_THEME_DIR" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+yaml_path = Path(sys.argv[1])
+out_dir = Path(sys.argv[2])
+
+def strip_yaml_comment(val: str) -> str:
+    val = val.strip()
+    if not val:
+        return ""
+    if val[0] in ("'", '"'):
+        q = val[0]
+        end = val.find(q, 1)
+        if end != -1:
+            return val[1:end].strip()
+        return val[1:].strip()
+    out = []
+    for i, ch in enumerate(val):
+        if ch == "#" and i > 0 and val[i - 1].isspace():
+            break
+        out.append(ch)
+    return "".join(out).strip()
+
+def norm_hex(v: str) -> str:
+    v = v.strip().lstrip("#")
+    if re.fullmatch(r"[0-9a-fA-F]{6}", v):
+        return "#" + v.lower()
+    if re.fullmatch(r"[0-9a-fA-F]{3}", v):
+        return "#" + "".join(c * 2 for c in v).lower()
+    return ""
+
+vals = {}
+for raw in yaml_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+    s = raw.strip()
+    if not s or s.startswith("#") or ":" not in s:
+        continue
+    k, v = s.split(":", 1)
+    k = k.strip().lower()
+    vals[k] = strip_yaml_comment(v)
+
+b00 = norm_hex(vals.get("base00", ""))
+b05 = norm_hex(vals.get("base05", ""))
+b08 = norm_hex(vals.get("base08", ""))
+if not (b00 and b05 and b08):
+    sys.stderr.write("Invalid base16 file: missing or invalid base00/base05/base08\n")
+    raise SystemExit(1)
+
+b01 = norm_hex(vals.get("base01", "")) or b00
+b02 = norm_hex(vals.get("base02", "")) or b01
+b03 = norm_hex(vals.get("base03", "")) or b02
+b04 = norm_hex(vals.get("base04", "")) or b03
+b0d = norm_hex(vals.get("base0d", "")) or b08
+
+raw_slug = vals.get("slug") or vals.get("scheme") or yaml_path.stem
+slug = re.sub(r"[^a-z0-9]+", "-", raw_slug.lower()).strip("-") or "base16-custom"
+out_dir.mkdir(parents=True, exist_ok=True)
+out = out_dir / f"{slug}.conf"
+out.write_text(
+    f"name = {slug}\n"
+    f"bg = {b00}\n"
+    f"bar_bg = {b01}\n"
+    f"surface = {b02}\n"
+    f"border_active = {b0d}\n"
+    f"border_inactive = {b03}\n"
+    f"accent = {b08}\n"
+    f"fg = {b05}\n"
+    f"fg_dim = {b04}\n"
+    f"gap = 8\n"
+    f"border_width = 2\n"
+    f"bar_height = 28\n",
+    encoding="utf-8",
+)
+print(slug)
+PY
+)"
+    printf 'Imported %s -> %s/%s.conf\n' "$slug" "$USER_THEME_DIR" "$slug"
     apply_theme "$slug"
 }
 
@@ -532,7 +773,7 @@ new_theme() {
     [ -f "$WM_CFG/current" ] && cur="$(cat "$WM_CFG/current")"
     base_file="$(find_theme_file "$cur" || find_theme_file crimson-noir || true)"
     if [ -n "$base_file" ]; then
-        sed "s/^name = .*/name = ${slug}/" "$base_file" > "$out"
+        sed "s/^name[[:space:]]*=.*/name = ${slug}/" "$base_file" > "$out"
     else
         cat > "$out" <<EOF
 name = ${slug}
@@ -567,17 +808,27 @@ case "$cmd" in
     next|--next)
         cur="crimson-noir"
         [ -f "$WM_CFG/current" ] && cur="$(cat "$WM_CFG/current")"
-        set -- $(list_themes)
-        first="$1"
+        themes="$(list_themes)"
+        if [ -z "$themes" ]; then
+            echo "No themes found" >&2
+            exit 1
+        fi
+        first=""
         found=0
         next=""
-        for t in "$@"; do
+        old_ifs="$IFS"
+        IFS='
+'
+        for t in $themes; do
+            [ -n "$t" ] || continue
+            [ -z "$first" ] && first="$t"
             if [ "$found" -eq 1 ]; then
                 next="$t"
                 break
             fi
             [ "$t" = "$cur" ] && found=1
         done
+        IFS="$old_ifs"
         [ -z "$next" ] && next="$first"
         apply_theme "$next"
         ;;

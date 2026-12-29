@@ -1,60 +1,249 @@
 #!/usr/bin/env python3
-"""Minimal floating TUI settings panel for cruor-wm."""
-
 from __future__ import annotations
 
 import curses
 import os
+import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 WM_CONF = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "cruor-wm" / "cruorwm.conf"
 
 
-def _set_conf_kv(key: str, value: str) -> None:
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _set_conf_kv(key: str, value: str, *, reload_wm: bool = True) -> None:
     WM_CONF.parent.mkdir(parents=True, exist_ok=True)
     if not WM_CONF.is_file():
         sys_src = Path("/usr/share/cruor-wm/cruorwm.conf")
         if sys_src.is_file():
-            WM_CONF.write_text(sys_src.read_text(encoding="utf-8"), encoding="utf-8")
+            _atomic_write(WM_CONF, sys_src.read_text(encoding="utf-8"))
     lines = WM_CONF.read_text(encoding="utf-8", errors="ignore").splitlines() if WM_CONF.is_file() else []
     replaced = False
+    key_low = key.lower()
     out = []
     for ln in lines:
         s = ln.strip()
-        if not s.startswith("#") and "=" in s and s.split("=", 1)[0].strip() == key:
+        if not s.startswith("#") and "=" in s and s.split("=", 1)[0].strip().lower() == key_low:
             out.append(f"{key} = {value}")
             replaced = True
         else:
             out.append(ln)
     if not replaced:
         out.append(f"{key} = {value}")
-    WM_CONF.write_text("\n".join(out) + "\n", encoding="utf-8")
-    if shutil.which("cruorctl"):
-        subprocess.run(["cruorctl", "reload"], check=False)
+    _atomic_write(WM_CONF, "\n".join(out) + "\n")
+    if reload_wm and shutil.which("cruorctl"):
+        subprocess.run(["cruorctl", "reload"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def _menu(stdscr: curses.window, title: str, items: list[str]) -> str | None:
-    idx = 0
+def _set_output_rule(output_name: str, mode_spec: str) -> None:
+    WM_CONF.parent.mkdir(parents=True, exist_ok=True)
+    if not WM_CONF.is_file():
+        sys_src = Path("/usr/share/cruor-wm/cruorwm.conf")
+        if sys_src.is_file():
+            _atomic_write(WM_CONF, sys_src.read_text(encoding="utf-8"))
+    lines = WM_CONF.read_text(encoding="utf-8", errors="ignore").splitlines() if WM_CONF.is_file() else []
+    kept = []
+    preserved_tail: list[str] = []
+    for ln in lines:
+        s = ln.strip()
+        if not s.startswith("#") and "=" in s:
+            k, v = s.split("=", 1)
+            if k.strip().lower() == "output":
+                parts = [p.strip() for p in v.split(",")]
+                if parts and parts[0] == output_name:
+                    preserved_tail = [p for p in parts[2:] if p]
+                    continue
+        kept.append(ln)
+    new_line = f"output = {output_name}, {mode_spec}"
+    if preserved_tail:
+        new_line += ", " + ", ".join(preserved_tail)
+    kept.append(new_line)
+    _atomic_write(WM_CONF, "\n".join(kept) + "\n")
+
+
+def _kb_layout_choices() -> list[str]:
+    base = ["us", "us,ru", "us,de", "us,es", "us,fr", "us,pt", "us,pl", "us,ua", "us,it", "us,jp"]
+    lst = Path("/usr/share/X11/xkb/rules/base.lst")
+    if lst.is_file():
+        in_layout = False
+        seen = set(base)
+        for raw in lst.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = raw.strip()
+            if s.startswith("!"):
+                in_layout = (s == "! layout")
+                continue
+            if in_layout and s:
+                code = s.split()[0]
+                if code not in seen and re.fullmatch(r"[a-z]{2,8}", code):
+                    combo = f"us,{code}" if code != "us" else "us"
+                    if combo not in seen:
+                        base.append(combo)
+                        seen.add(combo)
+                    seen.add(code)
+    return base
+
+
+def _get_conf_val(key: str) -> str:
+    if not WM_CONF.is_file():
+        return ""
+    key_low = key.lower()
+    val = ""
+    for ln in WM_CONF.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = ln.strip()
+        if not s.startswith("#") and "=" in s:
+            k, v = s.split("=", 1)
+            if k.strip().lower() == key_low:
+                val = v.strip()
+    return val
+
+
+def _parse_wlr_randr() -> list[tuple[str, list[tuple[str, str, bool]]]]:
+    if not shutil.which("wlr-randr"):
+        return []
+    res = subprocess.run(["wlr-randr"], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return []
+    outputs: list[tuple[str, list[tuple[str, str, bool]]]] = []
+    cur_name = ""
+    cur_modes: list[tuple[str, str, bool]] = []
+    in_modes = False
+    for raw in res.stdout.splitlines():
+        if raw and not raw[0].isspace():
+            if cur_name:
+                outputs.append((cur_name, cur_modes))
+            cur_name = raw.split()[0]
+            cur_modes = []
+            in_modes = False
+            continue
+        s = raw.strip()
+        if s == "Modes:":
+            in_modes = True
+            continue
+        if in_modes:
+            m = re.match(r"^(\d+x\d+)\s+px,\s+([\d.]+)\s+Hz(.*)$", s)
+            if m:
+                raw_hz = m.group(2)
+                spec = f"{m.group(1)}@{raw_hz}"
+                exact_arg = f"{m.group(1)}@{raw_hz}Hz"
+                is_cur = "current" in m.group(3)
+                cur_modes.append((spec, exact_arg, is_cur))
+            elif s.endswith(":"):
+                in_modes = False
+    if cur_name:
+        outputs.append((cur_name, cur_modes))
+    return outputs
+
+
+def _pick_display_mode(stdscr: curses.window) -> None:
+    outs = _parse_wlr_randr()
+    if not outs:
+        return
+    if len(outs) == 1:
+        oname, modes = outs[0]
+    else:
+        oname = _menu(stdscr, "Display", [o[0] for o in outs])
+        if not oname:
+            return
+        modes = next(m for n, m in outs if n == oname)
+    if not modes:
+        return
+
+    def sort_key(item: tuple[str, str, bool]) -> tuple[int, float]:
+        res_s, hz_s = item[0].split("@", 1)
+        w, h = res_s.split("x", 1)
+        return (int(w) * int(h), float(hz_s))
+
+    ordered = sorted(modes, key=sort_key, reverse=True)
+    labels = [f"{spec}{' *' if cur else ''}" for spec, _, cur in ordered]
+    label_to_item = {lbl: item for lbl, item in zip(labels, ordered)}
+    pick = _menu(stdscr, oname, labels)
+    if not pick:
+        return
+    spec, mode_arg, _ = label_to_item[pick]
+    r = subprocess.run(["wlr-randr", "--output", oname, "--mode", mode_arg], check=False, capture_output=True, text=True)
+    if r.returncode == 0:
+        _set_output_rule(oname, spec)
+    else:
+        err = (r.stderr or r.stdout or "Failed to apply mode").strip().splitlines()
+        _menu(stdscr, "Display Error", [err[0] if err else f"wlr-randr exited {r.returncode}", "OK"])
+
+
+def _theme_fg_color() -> int:
+    cur_file = WM_CONF.parent / "current"
+    name = cur_file.read_text(encoding="utf-8", errors="ignore").strip() if cur_file.is_file() else "crimson-noir"
+    table = {
+        "crimson-noir": curses.COLOR_RED,
+        "copper-rust": curses.COLOR_RED,
+        "amber-ember": curses.COLOR_YELLOW,
+        "gold-ochre": curses.COLOR_YELLOW,
+        "moss-olive": curses.COLOR_GREEN,
+        "forest-abyss": curses.COLOR_GREEN,
+        "ocean-teal": curses.COLOR_CYAN,
+        "arctic-cyan": curses.COLOR_CYAN,
+        "midnight-slate": curses.COLOR_BLUE,
+        "cobalt-pulse": curses.COLOR_BLUE,
+        "plum-obsidian": curses.COLOR_MAGENTA,
+        "orchid-night": curses.COLOR_MAGENTA,
+        "sakura-dusk": curses.COLOR_MAGENTA,
+        "graphite-mono": curses.COLOR_WHITE,
+    }
+    return table.get(name, curses.COLOR_RED)
+
+
+def _apply_curses_theme() -> None:
+    try:
+        curses.start_color()
+        curses.use_default_colors()
+        fg = _theme_fg_color()
+        sel_fg = curses.COLOR_BLACK if fg in (curses.COLOR_YELLOW, curses.COLOR_CYAN, curses.COLOR_GREEN, curses.COLOR_WHITE) else curses.COLOR_WHITE
+        curses.init_pair(1, fg, -1)
+        curses.init_pair(2, sel_fg, fg)
+        curses.init_pair(3, curses.COLOR_WHITE, -1)
+    except curses.error:
+        pass
+
+
+def _menu(stdscr: curses.window, title: str, items: list[str], default_item: str = "") -> str | None:
+    idx = items.index(default_item) if default_item in items else 0
     while True:
         stdscr.erase()
         my, mx = stdscr.getmaxyx()
-        bw = min(max(44, max(len(i) for i in items) + 8), max(24, mx - 4))
-        bh = min(len(items) + 6, max(8, my - 4))
-        top = max(1, (my - bh) // 2)
-        left = max(1, (mx - bw) // 2)
+        bw = min(max(36, max(len(i) for i in items) + 8, len(title) + 8), max(20, mx - 4))
+        vis = max(1, min(len(items), my - 8))
+        bh = min(vis + 5, max(7, my - 2))
+        top = max(0, (my - bh) // 2)
+        left = max(0, (mx - bw) // 2)
+        start = max(0, min(idx - vis // 2, len(items) - vis))
         try:
-            stdscr.addstr(top, left, "┌" + "─" * (bw - 2) + "┐")
+            stdscr.addstr(top, left, "┌" + "─" * (bw - 2) + "┐", curses.color_pair(1))
             for r in range(1, bh - 1):
-                stdscr.addstr(top + r, left, "│" + " " * (bw - 2) + "│")
-            stdscr.addstr(top + bh - 1, left, "└" + "─" * (bw - 2) + "┘")
-            stdscr.addstr(top + 1, left + 2, f" {title} "[: bw - 4], curses.A_BOLD)
-            stdscr.addstr(top + 2, left + 1, "─" * (bw - 2))
-            for i, txt in enumerate(items[: bh - 5]):
-                attr = curses.A_REVERSE if i == idx else curses.A_NORMAL
-                stdscr.addstr(top + 3 + i, left + 3, f" {txt} "[: bw - 6].ljust(bw - 6), attr)
-            stdscr.addstr(top + bh - 2, left + 2, "Up/Down Enter  q/Esc: back"[: bw - 4], curses.A_DIM)
+                stdscr.addstr(top + r, left, "│", curses.color_pair(1))
+                stdscr.addstr(top + r, left + 1, " " * (bw - 2))
+                stdscr.addstr(top + r, left + bw - 1, "│", curses.color_pair(1))
+            stdscr.addstr(top + bh - 1, left, "└" + "─" * (bw - 2) + "┘", curses.color_pair(1))
+            stdscr.addstr(top + 1, left + 2, f" {title} "[: bw - 4], curses.color_pair(1) | curses.A_BOLD)
+            stdscr.addstr(top + 2, left, "├" + "─" * (bw - 2) + "┤", curses.color_pair(1))
+            for row in range(vis):
+                oi = start + row
+                txt = items[oi]
+                attr = curses.color_pair(2) if oi == idx else curses.color_pair(3)
+                stdscr.addstr(top + 3 + row, left + 3, f" {txt} "[: bw - 6].ljust(bw - 6), attr)
         except curses.error:
             pass
         stdscr.refresh()
@@ -71,65 +260,73 @@ def _menu(stdscr: curses.window, title: str, items: list[str]) -> str | None:
 
 def _run_settings(stdscr: curses.window) -> None:
     curses.curs_set(0)
+    curses.set_escdelay(25)
+    _apply_curses_theme()
     while True:
         choice = _menu(
             stdscr,
-            "Cruor Settings",
+            "Settings",
             [
                 "Theme",
                 "Wallpaper",
+                "Display",
                 "Bar Position",
+                "Window Mode",
                 "Keyboard Layout",
-                "Monitors (wlr-randr)",
-                "Keybinding Shortcuts",
                 "Quit",
             ],
         )
         if choice in (None, "Quit"):
             break
         if choice == "Theme":
-            res = subprocess.run(["cruor-theme", "list"], capture_output=True, text=True, check=False)
-            themes = [x.strip() for x in res.stdout.splitlines() if x.strip()]
-            if themes:
-                pick = _menu(stdscr, "Select Theme", themes)
-                if pick:
-                    subprocess.run(["cruor-theme", pick], check=False)
+            if shutil.which("cruor-theme"):
+                res = subprocess.run(["cruor-theme", "list"], capture_output=True, text=True, check=False)
+                themes = [x.strip() for x in res.stdout.splitlines() if x.strip()]
+                cur_th = ""
+                cur_res = subprocess.run(["cruor-theme", "current"], capture_output=True, text=True, check=False)
+                if cur_res.returncode == 0:
+                    cur_th = cur_res.stdout.strip()
+                if themes:
+                    pick = _menu(stdscr, "Theme", themes, default_item=cur_th)
+                    if pick:
+                        subprocess.run(["cruor-theme", pick], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        _apply_curses_theme()
         elif choice == "Wallpaper":
-            act = _menu(stdscr, "Wallpaper", ["Pick from ~/Pictures", "Clear wallpaper"])
-            if act == "Pick from ~/Pictures" and shutil.which("cruor-wallpaper"):
+            act = _menu(stdscr, "Wallpaper", ["Pick", "Clear"])
+            if act == "Pick" and shutil.which("cruor-wallpaper"):
                 curses.endwin()
-                res = subprocess.run(["cruor-wallpaper", "--pick"], check=False)
-                if res.returncode != 0:
-                    input("\nWallpaper command failed. Press Enter to return...")
+                r = subprocess.run(["cruor-wallpaper", "--pick"], check=False, capture_output=True, text=True)
+                stdscr.clearok(True)
+                try:
+                    curses.curs_set(0)
+                except curses.error:
+                    pass
                 stdscr.refresh()
-            elif act == "Clear wallpaper" and shutil.which("cruor-wallpaper"):
-                subprocess.run(["cruor-wallpaper", "--clear"], check=False)
+                curses.doupdate()
+                if r.returncode != 0:
+                    err = (r.stderr or "Wallpaper error").strip().splitlines()[0]
+                    _menu(stdscr, "Wallpaper Error", [err, "OK"])
+            elif act == "Clear" and shutil.which("cruor-wallpaper"):
+                subprocess.run(["cruor-wallpaper", "--clear"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif choice == "Display":
+            _pick_display_mode(stdscr)
         elif choice == "Bar Position":
-            pos = _menu(stdscr, "Bar Position", ["bottom", "top", "left", "right"])
+            pos = _menu(stdscr, "Bar Position", ["bottom", "top", "left", "right"], default_item=_get_conf_val("bar_position") or "bottom")
             if pos:
                 _set_conf_kv("bar_position", pos)
+        elif choice == "Window Mode":
+            wm_mode = _menu(stdscr, "Window Mode", ["tile", "float"], default_item=_get_conf_val("default_mode") or "tile")
+            if wm_mode:
+                _set_conf_kv("default_mode", wm_mode)
         elif choice == "Keyboard Layout":
-            lay = _menu(stdscr, "Keyboard Layout", ["us", "us,ru", "us,de", "us,fr"])
+            lay = _menu(stdscr, "Keyboard Layout", _kb_layout_choices(), default_item=_get_conf_val("kb_layout") or "us")
             if lay:
-                _set_conf_kv("kb_layout", lay)
+                cur_opts = _get_conf_val("kb_options")
+                kept_opts = [o.strip() for o in cur_opts.split(",") if o.strip() and not o.strip().startswith("grp:")]
                 if "," in lay:
-                    _set_conf_kv("kb_options", "grp:alt_shift_toggle")
-                else:
-                    _set_conf_kv("kb_options", "")
-        elif choice == "Monitors (wlr-randr)":
-            curses.endwin()
-            if shutil.which("wlr-randr"):
-                subprocess.run(["wlr-randr"], check=False)
-            else:
-                print("wlr-randr is not installed.")
-            input("\nPress Enter to return...")
-            stdscr.refresh()
-        elif choice == "Keybinding Shortcuts":
-            curses.endwin()
-            if shutil.which("cruor-shortcuts"):
-                subprocess.run(["cruor-shortcuts", "--stdout"], check=False)
-            input("\nPress Enter to return...")
-            stdscr.refresh()
+                    kept_opts.append("grp:alt_shift_toggle")
+                _set_conf_kv("kb_layout", lay, reload_wm=False)
+                _set_conf_kv("kb_options", ",".join(kept_opts))
 
 
 def main() -> int:

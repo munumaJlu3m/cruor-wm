@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "theme.h"
 
 #include <ctype.h>
@@ -8,7 +10,10 @@
 
 static void copy_str(char *dst, size_t cap, const char *src) {
     if (!src || !cap) return;
-    snprintf(dst, cap, "%s", src);
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
 }
 
 static char *trim_ws(char *s) {
@@ -30,19 +35,55 @@ static char *strip_quotes(char *s) {
     return s;
 }
 
+static void unescape_quoted(char *dst, size_t cap, const char *src) {
+    if (!cap) return;
+    size_t di = 0;
+    for (size_t i = 0; src[i] && di + 1 < cap; i++) {
+        if (src[i] == '\\' && (src[i + 1] == '"' || src[i + 1] == '\\')) {
+            i++;
+        }
+        dst[di++] = src[i];
+    }
+    dst[di] = '\0';
+}
+
 static void copy_path(char *dst, size_t cap, const char *src) {
     if (!src || !cap) return;
     char buf[512];
     snprintf(buf, sizeof(buf), "%s", src);
-    char *clean = strip_quotes(buf);
+    char *t = trim_ws(buf);
+    size_t len = strlen(t);
+    char clean[512];
+    if (len >= 2 && t[0] == '"' && t[len - 1] == '"') {
+        t[len - 1] = '\0';
+        unescape_quoted(clean, sizeof(clean), t + 1);
+    } else if (len >= 2 && t[0] == '\'' && t[len - 1] == '\'') {
+        t[len - 1] = '\0';
+        copy_str(clean, sizeof(clean), t + 1);
+    } else {
+        copy_str(clean, sizeof(clean), t);
+    }
     if (clean[0] == '~' && (clean[1] == '/' || clean[1] == '\0')) {
         const char *home = getenv("HOME");
         if (home && *home) {
-            snprintf(dst, cap, "%s%s", home, clean + 1);
+            size_t hlen = strlen(home);
+            size_t rlen = strlen(clean + 1);
+            if (hlen + rlen < cap) {
+                memcpy(dst, home, hlen);
+                memcpy(dst + hlen, clean + 1, rlen + 1);
+            } else {
+                copy_str(dst, cap, home);
+            }
             return;
         }
     }
-    snprintf(dst, cap, "%s", clean);
+    copy_str(dst, cap, clean);
+}
+
+static bool is_valid_wall_mode(const char *src) {
+    return strcasecmp(src, "fill") == 0 || strcasecmp(src, "fit") == 0 ||
+           strcasecmp(src, "stretch") == 0 || strcasecmp(src, "center") == 0 ||
+           strcasecmp(src, "tile") == 0;
 }
 
 static void normalize_wall_mode(char *dst, size_t cap, const char *src) {
@@ -54,21 +95,50 @@ static void normalize_wall_mode(char *dst, size_t cap, const char *src) {
 }
 
 static void set_wall_output(struct cruor_theme *t, const char *raw) {
-    char buf[512];
+    char buf[1024];
     snprintf(buf, sizeof(buf), "%s", raw);
     char *c1 = strchr(buf, ',');
     if (!c1) return;
     *c1 = '\0';
     char *out_name = strip_quotes(buf);
     char *rest = trim_ws(c1 + 1);
-    char *c2 = strchr(rest, ',');
-    char *mode_str = "fill";
-    if (c2) {
-        *c2 = '\0';
-        mode_str = strip_quotes(c2 + 1);
+    if (!*out_name || !*rest) return;
+
+    char mode_buf[16] = "fill";
+    char *path_part = rest;
+
+    if (rest[0] == '"' || rest[0] == '\'') {
+        char q = rest[0];
+        char *end = NULL;
+        for (char *p = rest + 1; *p; p++) {
+            if (q == '"' && *p == '\\' && p[1]) {
+                p++;
+                continue;
+            }
+            if (*p == q) {
+                end = p;
+                break;
+            }
+        }
+        if (end) {
+            char *after = trim_ws(end + 1);
+            if (*after == ',') {
+                char *ms = strip_quotes(after + 1);
+                if (is_valid_wall_mode(ms)) normalize_wall_mode(mode_buf, sizeof(mode_buf), ms);
+            }
+            end[1] = '\0';
+        }
+    } else {
+        char *last_comma = strrchr(rest, ',');
+        if (last_comma) {
+            char *ms = strip_quotes(last_comma + 1);
+            if (is_valid_wall_mode(ms)) {
+                normalize_wall_mode(mode_buf, sizeof(mode_buf), ms);
+                *last_comma = '\0';
+                path_part = trim_ws(rest);
+            }
+        }
     }
-    char *path_str = strip_quotes(rest);
-    if (!*out_name) return;
 
     int idx = -1;
     for (int i = 0; i < t->n_wall_outputs; i++) {
@@ -82,8 +152,8 @@ static void set_wall_output(struct cruor_theme *t, const char *raw) {
         idx = t->n_wall_outputs++;
     }
     copy_str(t->wall_outputs[idx].output, sizeof(t->wall_outputs[idx].output), out_name);
-    copy_path(t->wall_outputs[idx].path, sizeof(t->wall_outputs[idx].path), path_str);
-    normalize_wall_mode(t->wall_outputs[idx].mode, sizeof(t->wall_outputs[idx].mode), mode_str);
+    copy_path(t->wall_outputs[idx].path, sizeof(t->wall_outputs[idx].path), path_part);
+    copy_str(t->wall_outputs[idx].mode, sizeof(t->wall_outputs[idx].mode), mode_buf);
 }
 
 void cruor_theme_defaults(struct cruor_theme *t) {
@@ -105,7 +175,7 @@ void cruor_theme_defaults(struct cruor_theme *t) {
     t->bar_pos = 0;
     t->bar_size = 0;
     t->bar_show_cpu = true;
-    copy_str(t->bar_modules, sizeof(t->bar_modules), "tray gpu net bt dnd vol kb bat temp cpu ram clock");
+    copy_str(t->bar_modules, sizeof(t->bar_modules), "tray net bt dnd vol kb bat temp cpu ram clock");
     copy_str(t->bar_sep, sizeof(t->bar_sep), "");
 }
 
@@ -119,42 +189,67 @@ static int parse_bar_pos_val(const char *v) {
 static bool parse_theme_file(struct cruor_theme *t, const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) return false;
-    char line[512];
-    while (fgets(line, sizeof(line), f)) {
+    char *line = NULL;
+    size_t cap = 0;
+    while (getline(&line, &cap, f) >= 0) {
         char *p = trim_ws(line);
         if (!*p || *p == '#') continue;
         char *eq = strchr(p, '=');
         if (!eq) continue;
         *eq = '\0';
         char *k = trim_ws(p);
-        char *v = trim_ws(eq + 1);
-        if (strcmp(k, "name") == 0) copy_str(t->name, sizeof(t->name), v);
-        else if (strcmp(k, "bg") == 0) copy_str(t->bg_hex, sizeof(t->bg_hex), v);
-        else if (strcmp(k, "bar_bg") == 0) copy_str(t->bar_bg_hex, sizeof(t->bar_bg_hex), v);
-        else if (strcmp(k, "surface") == 0) copy_str(t->surface_hex, sizeof(t->surface_hex), v);
-        else if (strcmp(k, "border_active") == 0) copy_str(t->border_active_hex, sizeof(t->border_active_hex), v);
-        else if (strcmp(k, "border_inactive") == 0) copy_str(t->border_inactive_hex, sizeof(t->border_inactive_hex), v);
-        else if (strcmp(k, "accent") == 0) copy_str(t->accent_hex, sizeof(t->accent_hex), v);
-        else if (strcmp(k, "fg") == 0) copy_str(t->fg_hex, sizeof(t->fg_hex), v);
-        else if (strcmp(k, "fg_dim") == 0) copy_str(t->fg_dim_hex, sizeof(t->fg_dim_hex), v);
-        else if (strcmp(k, "wallpaper") == 0) copy_path(t->wallpaper, sizeof(t->wallpaper), v);
-        else if (strcmp(k, "wallpaper_mode") == 0) normalize_wall_mode(t->wallpaper_mode, sizeof(t->wallpaper_mode), strip_quotes(v));
-        else if (strcmp(k, "wallpaper_output") == 0) set_wall_output(t, v);
-        else if (strcmp(k, "gap") == 0) t->gap = atoi(v);
-        else if (strcmp(k, "border_width") == 0) t->border_width = atoi(v);
-        else if (strcmp(k, "bar_height") == 0) t->bar_height = atoi(v);
+        char *raw_v = eq + 1;
+        size_t rlen = strlen(raw_v);
+        while (rlen > 0 && (raw_v[rlen - 1] == '\n' || raw_v[rlen - 1] == '\r')) raw_v[--rlen] = '\0';
+        char *v = trim_ws(raw_v);
+        if (strcasecmp(k, "name") == 0) copy_str(t->name, sizeof(t->name), v);
+        else if (strcasecmp(k, "bg") == 0) copy_str(t->bg_hex, sizeof(t->bg_hex), v);
+        else if (strcasecmp(k, "bar_bg") == 0) copy_str(t->bar_bg_hex, sizeof(t->bar_bg_hex), v);
+        else if (strcasecmp(k, "surface") == 0) copy_str(t->surface_hex, sizeof(t->surface_hex), v);
+        else if (strcasecmp(k, "border_active") == 0) copy_str(t->border_active_hex, sizeof(t->border_active_hex), v);
+        else if (strcasecmp(k, "border_inactive") == 0) copy_str(t->border_inactive_hex, sizeof(t->border_inactive_hex), v);
+        else if (strcasecmp(k, "accent") == 0) copy_str(t->accent_hex, sizeof(t->accent_hex), v);
+        else if (strcasecmp(k, "fg") == 0) copy_str(t->fg_hex, sizeof(t->fg_hex), v);
+        else if (strcasecmp(k, "fg_dim") == 0) copy_str(t->fg_dim_hex, sizeof(t->fg_dim_hex), v);
+        else if (strcasecmp(k, "wallpaper") == 0) copy_path(t->wallpaper, sizeof(t->wallpaper), v);
+        else if (strcasecmp(k, "wallpaper_mode") == 0) normalize_wall_mode(t->wallpaper_mode, sizeof(t->wallpaper_mode), strip_quotes(v));
+        else if (strcasecmp(k, "wallpaper_output") == 0) set_wall_output(t, v);
+        else if (strcasecmp(k, "gap") == 0) t->gap = atoi(v);
+        else if (strcasecmp(k, "border_width") == 0) t->border_width = atoi(v);
+        else if (strcasecmp(k, "bar_height") == 0) t->bar_height = atoi(v);
         else if (strcasecmp(k, "bar_position") == 0) t->bar_pos = parse_bar_pos_val(v);
         else if (strcasecmp(k, "bar_size") == 0) t->bar_size = atoi(v);
         else if (strcasecmp(k, "bar_modules") == 0) copy_str(t->bar_modules, sizeof(t->bar_modules), v);
-        else if (strcasecmp(k, "bar_sep") == 0) copy_str(t->bar_sep, sizeof(t->bar_sep), v);
+        else if (strcasecmp(k, "bar_sep") == 0) {
+            char *sp = eq + 1;
+            if (*sp == ' ' && sp[1] != '\0') {
+                char *chk = sp;
+                size_t sl = strlen(sp);
+                if (sl >= 2 && ((chk[0] == '"' && chk[sl - 1] == '"') || (chk[0] == '\'' && chk[sl - 1] == '\''))) {
+                    sp = strip_quotes(sp);
+                }
+                if (sp[0] == ' ' && (sp[1] == '"' || sp[1] == '\'')) sp = strip_quotes(sp);
+                else if (sp == eq + 1) sp++;
+            } else {
+                sp = strip_quotes(sp);
+            }
+            copy_str(t->bar_sep, sizeof(t->bar_sep), sp);
+        }
         else if (strcasecmp(k, "bar_show_cpu") == 0) {
-            t->bar_show_cpu = (strcasecmp(v, "true") == 0 || strcasecmp(v, "yes") == 0 || strcmp(v, "1") == 0);
+            t->bar_show_cpu = (strcasecmp(v, "true") == 0 || strcasecmp(v, "yes") == 0 ||
+                               strcasecmp(v, "on") == 0 || strcmp(v, "1") == 0);
         }
     }
+    free(line);
     fclose(f);
     if (t->gap < 0) t->gap = 0;
-    if (t->border_width < 1) t->border_width = 1;
+    if (t->gap > 128) t->gap = 128;
+    if (t->border_width < 0) t->border_width = 0;
+    if (t->border_width > 32) t->border_width = 32;
     if (t->bar_height < 20) t->bar_height = 20;
+    if (t->bar_height > 200) t->bar_height = 200;
+    if (t->bar_size < 0) t->bar_size = 0;
+    if (t->bar_size > 200) t->bar_size = 200;
     return true;
 }
 
@@ -204,12 +299,47 @@ bool cruor_theme_load(struct cruor_theme *t) {
 struct cruor_rgba cruor_parse_hex(const char *hex, float alpha) {
     struct cruor_rgba c = {0.0f, 0.0f, 0.0f, alpha};
     if (!hex) return c;
-    if (hex[0] == '#') hex++;
-    unsigned long v = strtoul(hex, NULL, 16);
-    if (strlen(hex) == 6) {
-        c.r = ((v >> 16) & 0xff) / 255.0f * alpha;
-        c.g = ((v >> 8) & 0xff) / 255.0f * alpha;
-        c.b = (v & 0xff) / 255.0f * alpha;
+    while (*hex && isspace((unsigned char)*hex)) hex++;
+    if (*hex == '#') hex++;
+    size_t len = strlen(hex);
+    while (len > 0 && isspace((unsigned char)hex[len - 1])) len--;
+    if (len != 3 && len != 4 && len != 6 && len != 8) return c;
+    for (size_t i = 0; i < len; i++) {
+        if (!isxdigit((unsigned char)hex[i])) return c;
+    }
+    char buf[9];
+    memcpy(buf, hex, len);
+    buf[len] = '\0';
+    char *endptr = NULL;
+    unsigned long v = strtoul(buf, &endptr, 16);
+    if (!endptr || *endptr != '\0') return c;
+    if (len == 3) {
+        unsigned r = (unsigned)((v >> 8) & 0xf);
+        unsigned g = (unsigned)((v >> 4) & 0xf);
+        unsigned b = (unsigned)(v & 0xf);
+        c.r = (float)((r << 4) | r) / 255.0f;
+        c.g = (float)((g << 4) | g) / 255.0f;
+        c.b = (float)((b << 4) | b) / 255.0f;
+        c.a = alpha;
+    } else if (len == 4) {
+        unsigned r = (unsigned)((v >> 12) & 0xf);
+        unsigned g = (unsigned)((v >> 8) & 0xf);
+        unsigned b = (unsigned)((v >> 4) & 0xf);
+        unsigned a = (unsigned)(v & 0xf);
+        c.r = (float)((r << 4) | r) / 255.0f;
+        c.g = (float)((g << 4) | g) / 255.0f;
+        c.b = (float)((b << 4) | b) / 255.0f;
+        c.a = ((float)((a << 4) | a) / 255.0f) * alpha;
+    } else if (len == 6) {
+        c.r = ((v >> 16) & 0xff) / 255.0f;
+        c.g = ((v >> 8) & 0xff) / 255.0f;
+        c.b = (v & 0xff) / 255.0f;
+        c.a = alpha;
+    } else if (len == 8) {
+        c.r = ((v >> 24) & 0xff) / 255.0f;
+        c.g = ((v >> 16) & 0xff) / 255.0f;
+        c.b = ((v >> 8) & 0xff) / 255.0f;
+        c.a = ((v & 0xff) / 255.0f) * alpha;
     }
     return c;
 }

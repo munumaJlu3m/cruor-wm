@@ -1,14 +1,44 @@
 #!/bin/sh
-# Launch user's configured or installed browser for Mod+b keybind
 
-if [ -n "${BROWSER:-}" ] && command -v "$BROWSER" >/dev/null 2>&1; then
-    exec "$BROWSER" "$@"
+if [ -n "${BROWSER:-}" ]; then
+    case "$BROWSER" in
+        *[[:space:]]*)
+            if command -v python3 >/dev/null 2>&1; then
+                exec python3 - "$@" <<'PY'
+import os
+import shlex
+import shutil
+import sys
+
+parts = shlex.split(os.environ.get("BROWSER", ""))
+if parts and shutil.which(parts[0]):
+    os.execvp(parts[0], parts + sys.argv[1:])
+raise SystemExit(1)
+PY
+            fi
+            ;;
+        *)
+            if command -v "$BROWSER" >/dev/null 2>&1; then
+                exec "$BROWSER" "$@"
+            fi
+            ;;
+    esac
 fi
 
-for b in firefox ungoogled-chromium chromium epiphany; do
+for b in firefox ungoogled-chromium chromium zen-browser floorp librewolf badwolf luakit netsurf epiphany; do
     if command -v "$b" >/dev/null 2>&1; then
         exec "$b" "$@"
     fi
 done
 
-exec foot -e sh -c 'printf "\nNo browser installed yet.\nRun: doas cruor-pkg install firefox\n  or: doas cruor-pkg install ungoogled-chromium\n\nPress Enter to close..."; read -r _'
+if command -v notify-send >/dev/null 2>&1; then
+    notify-send "No browser installed" "doas cruor-pkg install firefox (or ungoogled-chromium)"
+    exit 1
+fi
+
+if [ -t 2 ]; then
+    echo "No browser installed. Run: doas cruor-pkg install firefox (or ungoogled-chromium)" >&2
+    exit 1
+fi
+
+exec foot -T "Browser" -a cruor-browser-msg -W 56x6 -e sh -c 'printf "\nNo browser installed.\nRun: doas cruor-pkg install firefox\n  or: doas cruor-pkg install ungoogled-chromium\n"; read -r _'

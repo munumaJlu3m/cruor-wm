@@ -49,16 +49,25 @@ static void remove_bind(struct cruor_config *cfg, bool uses_main, uint32_t mods,
     for (int i = 0; i < cfg->n_binds; ) {
         struct cruor_keybind *e = &cfg->binds[i];
         if (e->uses_main_mod == uses_main && e->mods == mods && e->sym == low) {
-            cfg->binds[i] = cfg->binds[--cfg->n_binds];
+            for (int j = i; j < cfg->n_binds - 1; j++) {
+                cfg->binds[j] = cfg->binds[j + 1];
+            }
+            cfg->n_binds--;
         } else {
             i++;
         }
     }
 }
 
+static double parse_float_c(const char *s) {
+    char *endp = NULL;
+    return strtod(s, &endp);
+}
+
 void cruor_config_defaults(struct cruor_config *cfg) {
     memset(cfg, 0, sizeof(*cfg));
-    cfg->main_mod = WLR_MODIFIER_ALT | WLR_MODIFIER_LOGO;
+    cfg->main_mod = WLR_MODIFIER_LOGO;
+    cfg->default_mode = CRUOR_MODE_TILE;
     cfg->repeat_rate = 25;
     cfg->repeat_delay = 450;
     cfg->focus_follows_mouse = false;
@@ -76,40 +85,28 @@ void cruor_config_defaults(struct cruor_config *cfg) {
     add_or_replace_bind(cfg, true, 0, XKB_KEY_Return, CRUOR_ACT_EXEC, 0, "foot");
     add_or_replace_bind(cfg, true, WLR_MODIFIER_SHIFT, XKB_KEY_Return, CRUOR_ACT_MASTER_PROMOTE, 0, NULL);
     add_or_replace_bind(cfg, true, 0, XKB_KEY_f, CRUOR_ACT_EXEC, 0, "fuzzel");
+    add_or_replace_bind(cfg, true, 0, XKB_KEY_p, CRUOR_ACT_EXEC, 0, "cruor-menu");
     add_or_replace_bind(cfg, true, 0, XKB_KEY_b, CRUOR_ACT_EXEC, 0, "cruor-browser");
     add_or_replace_bind(cfg, true, 0, XKB_KEY_t, CRUOR_ACT_EXEC, 0, "cruor-theme menu");
-    add_or_replace_bind(cfg, true, 0, XKB_KEY_n, CRUOR_ACT_THEME_NEXT, 0, NULL);
-    add_or_replace_bind(cfg, true, 0, XKB_KEY_p, CRUOR_ACT_EXEC, 0, "cruor-menu");
-    add_or_replace_bind(cfg, true, 0, XKB_KEY_F1, CRUOR_ACT_EXEC, 0, "cruor-shortcuts");
     add_or_replace_bind(cfg, true, WLR_MODIFIER_CTRL, XKB_KEY_l, CRUOR_ACT_EXEC, 0, "swaylock");
-    add_or_replace_bind(cfg, false, 0, XKB_KEY_Print, CRUOR_ACT_EXEC, 0, "sh -c 'grim -g \"$(slurp)\" - | wl-copy'");
-    add_or_replace_bind(cfg, false, WLR_MODIFIER_SHIFT, XKB_KEY_Print, CRUOR_ACT_EXEC, 0, "sh -c 'grim - | wl-copy'");
+    add_or_replace_bind(cfg, false, 0, XKB_KEY_Print, CRUOR_ACT_EXEC, 0, "cruor-screenshot full");
+    add_or_replace_bind(cfg, false, WLR_MODIFIER_SHIFT, XKB_KEY_Print, CRUOR_ACT_EXEC, 0, "cruor-screenshot region");
     add_or_replace_bind(cfg, false, 0, XKB_KEY_XF86AudioRaiseVolume, CRUOR_ACT_EXEC, 0, "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+");
     add_or_replace_bind(cfg, false, 0, XKB_KEY_XF86AudioLowerVolume, CRUOR_ACT_EXEC, 0, "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-");
     add_or_replace_bind(cfg, false, 0, XKB_KEY_XF86AudioMute, CRUOR_ACT_EXEC, 0, "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle");
     add_or_replace_bind(cfg, false, 0, XKB_KEY_XF86MonBrightnessUp, CRUOR_ACT_EXEC, 0, "brightnessctl set +5%");
     add_or_replace_bind(cfg, false, 0, XKB_KEY_XF86MonBrightnessDown, CRUOR_ACT_EXEC, 0, "brightnessctl set 5%-");
     add_or_replace_bind(cfg, true, 0, XKB_KEY_q, CRUOR_ACT_CLOSE, 0, NULL);
-    add_or_replace_bind(cfg, true, 0, XKB_KEY_F4, CRUOR_ACT_CLOSE, 0, NULL);
+    add_or_replace_bind(cfg, false, WLR_MODIFIER_ALT, XKB_KEY_F4, CRUOR_ACT_CLOSE, 0, NULL);
+    add_or_replace_bind(cfg, true, 0, XKB_KEY_m, CRUOR_ACT_TOGGLE_MODE, 0, NULL);
     add_or_replace_bind(cfg, true, 0, XKB_KEY_space, CRUOR_ACT_TOGGLE_FLOAT, 0, NULL);
     add_or_replace_bind(cfg, true, WLR_MODIFIER_SHIFT, XKB_KEY_f, CRUOR_ACT_FULLSCREEN, 0, NULL);
-    add_or_replace_bind(cfg, true, 0, XKB_KEY_j, CRUOR_ACT_FOCUS_NEXT, 0, NULL);
     add_or_replace_bind(cfg, true, 0, XKB_KEY_Tab, CRUOR_ACT_FOCUS_NEXT, 0, NULL);
+    add_or_replace_bind(cfg, true, 0, XKB_KEY_j, CRUOR_ACT_FOCUS_NEXT, 0, NULL);
     add_or_replace_bind(cfg, true, 0, XKB_KEY_k, CRUOR_ACT_FOCUS_PREV, 0, NULL);
     add_or_replace_bind(cfg, true, 0, XKB_KEY_h, CRUOR_ACT_MASTER_SHRINK, 0, NULL);
     add_or_replace_bind(cfg, true, 0, XKB_KEY_l, CRUOR_ACT_MASTER_GROW, 0, NULL);
-    add_or_replace_bind(cfg, true, 0, XKB_KEY_i, CRUOR_ACT_NMASTER_INC, 0, NULL);
-    add_or_replace_bind(cfg, true, 0, XKB_KEY_d, CRUOR_ACT_NMASTER_DEC, 0, NULL);
-    add_or_replace_bind(cfg, true, 0, XKB_KEY_m, CRUOR_ACT_LAYOUT_CYCLE, 0, NULL);
-    add_or_replace_bind(cfg, true, 0, XKB_KEY_o, CRUOR_ACT_OVERVIEW, 0, NULL);
-    add_or_replace_bind(cfg, true, 0, XKB_KEY_bracketleft, CRUOR_ACT_SCROLL_LEFT, 0, NULL);
-    add_or_replace_bind(cfg, true, 0, XKB_KEY_bracketright, CRUOR_ACT_SCROLL_RIGHT, 0, NULL);
-    add_or_replace_bind(cfg, true, 0, XKB_KEY_s, CRUOR_ACT_SCRATCHPAD, 0, "default");
-    add_or_replace_bind(cfg, true, WLR_MODIFIER_SHIFT, XKB_KEY_s, CRUOR_ACT_STICKY, 0, NULL);
-    add_or_replace_bind(cfg, true, 0, XKB_KEY_r, CRUOR_ACT_RESIZE_MODE, 0, NULL);
-    add_or_replace_bind(cfg, true, 0, XKB_KEY_comma, CRUOR_ACT_OUTPUT_FOCUS_NEXT, 0, NULL);
     add_or_replace_bind(cfg, true, 0, XKB_KEY_period, CRUOR_ACT_OUTPUT_FOCUS_NEXT, 0, NULL);
-    add_or_replace_bind(cfg, true, WLR_MODIFIER_SHIFT, XKB_KEY_comma, CRUOR_ACT_OUTPUT_MOVE_NEXT, 0, NULL);
     add_or_replace_bind(cfg, true, WLR_MODIFIER_SHIFT, XKB_KEY_period, CRUOR_ACT_OUTPUT_MOVE_NEXT, 0, NULL);
     add_or_replace_bind(cfg, true, WLR_MODIFIER_SHIFT, XKB_KEY_r, CRUOR_ACT_RELOAD, 0, NULL);
     add_or_replace_bind(cfg, true, WLR_MODIFIER_SHIFT, XKB_KEY_e, CRUOR_ACT_EXIT, 0, NULL);
@@ -137,9 +134,11 @@ static uint32_t parse_main_mod(const char *val) {
             mask |= WLR_MODIFIER_LOGO;
         } else if (strcasecmp(tok, "ctrl") == 0 || strcasecmp(tok, "control") == 0) {
             mask |= WLR_MODIFIER_CTRL;
+        } else if (strcasecmp(tok, "shift") == 0) {
+            mask |= WLR_MODIFIER_SHIFT;
         }
     }
-    return mask ? mask : (WLR_MODIFIER_ALT | WLR_MODIFIER_LOGO);
+    return mask ? mask : WLR_MODIFIER_LOGO;
 }
 
 static xkb_keysym_t parse_keysym_token(const char *raw) {
@@ -148,6 +147,7 @@ static xkb_keysym_t parse_keysym_token(const char *raw) {
     if (strcasecmp(raw, "Esc") == 0) return XKB_KEY_Escape;
     if (strcasecmp(raw, "Space") == 0) return XKB_KEY_space;
     if (strcasecmp(raw, "BackSpace") == 0) return XKB_KEY_BackSpace;
+    if (strcmp(raw, "+") == 0) return XKB_KEY_plus;
     return xkb_keysym_from_name(raw, XKB_KEYSYM_CASE_INSENSITIVE);
 }
 
@@ -158,13 +158,25 @@ static bool parse_combo(const char *combo, bool *out_main, uint32_t *out_mods, x
     *out_mods = 0;
     *out_sym = XKB_KEY_NoSymbol;
 
+    char *trimmed = trim_ws(buf);
+    bool trailing_plus = false;
+    size_t tlen = strlen(trimmed);
+    if (tlen >= 2 && trimmed[tlen - 1] == '+' && trimmed[tlen - 2] != '+') {
+        trailing_plus = true;
+        trimmed[tlen - 1] = '\0';
+    } else if (tlen >= 2 && trimmed[tlen - 1] == '+' && trimmed[tlen - 2] == '+') {
+        trailing_plus = true;
+        trimmed[tlen - 1] = '\0';
+    }
+
     char *tokens[16];
     int nt = 0;
     char *save = NULL;
-    for (char *tok = strtok_r(buf, "+", &save); tok && nt < 16; tok = strtok_r(NULL, "+", &save)) {
+    for (char *tok = strtok_r(trimmed, "+", &save); tok && nt < 16; tok = strtok_r(NULL, "+", &save)) {
         char *t = trim_ws(tok);
         if (*t) tokens[nt++] = t;
     }
+    if (trailing_plus && nt < 16) tokens[nt++] = "+";
     if (nt <= 0) return false;
 
     for (int i = 0; i < nt - 1; i++) {
@@ -212,7 +224,10 @@ static void parse_bind_line(struct cruor_config *cfg, char *rhs) {
     bool uses_main = false;
     uint32_t mods = 0;
     xkb_keysym_t sym = XKB_KEY_NoSymbol;
-    if (!parse_combo(combo, &uses_main, &mods, &sym)) return;
+    if (!parse_combo(combo, &uses_main, &mods, &sym)) {
+        fprintf(stderr, "cruorwm config: invalid bind combo: %s\n", combo);
+        return;
+    }
 
     enum cruor_action act = CRUOR_ACT_NONE;
     int ws_idx = 0;
@@ -220,29 +235,18 @@ static void parse_bind_line(struct cruor_config *cfg, char *rhs) {
     else if (strcasecmp(act_str, "close") == 0) act = CRUOR_ACT_CLOSE;
     else if (strcasecmp(act_str, "reload") == 0) act = CRUOR_ACT_RELOAD;
     else if (strcasecmp(act_str, "exit") == 0 || strcasecmp(act_str, "quit") == 0) act = CRUOR_ACT_EXIT;
+    else if (strcasecmp(act_str, "toggle_mode") == 0) act = CRUOR_ACT_TOGGLE_MODE;
     else if (strcasecmp(act_str, "toggle_float") == 0) act = CRUOR_ACT_TOGGLE_FLOAT;
     else if (strcasecmp(act_str, "fullscreen") == 0) act = CRUOR_ACT_FULLSCREEN;
+    else if (strcasecmp(act_str, "maximize") == 0) act = CRUOR_ACT_MAXIMIZE;
     else if (strcasecmp(act_str, "focus_next") == 0) act = CRUOR_ACT_FOCUS_NEXT;
     else if (strcasecmp(act_str, "focus_prev") == 0) act = CRUOR_ACT_FOCUS_PREV;
     else if (strcasecmp(act_str, "master_promote") == 0) act = CRUOR_ACT_MASTER_PROMOTE;
     else if (strcasecmp(act_str, "master_grow") == 0) act = CRUOR_ACT_MASTER_GROW;
     else if (strcasecmp(act_str, "master_shrink") == 0) act = CRUOR_ACT_MASTER_SHRINK;
-    else if (strcasecmp(act_str, "nmaster_inc") == 0) act = CRUOR_ACT_NMASTER_INC;
-    else if (strcasecmp(act_str, "nmaster_dec") == 0) act = CRUOR_ACT_NMASTER_DEC;
-    else if (strcasecmp(act_str, "layout_cycle") == 0) act = CRUOR_ACT_LAYOUT_CYCLE;
-    else if (strcasecmp(act_str, "scroll_left") == 0) act = CRUOR_ACT_SCROLL_LEFT;
-    else if (strcasecmp(act_str, "scroll_right") == 0) act = CRUOR_ACT_SCROLL_RIGHT;
-    else if (strcasecmp(act_str, "overview") == 0) act = CRUOR_ACT_OVERVIEW;
-    else if (strcasecmp(act_str, "scratchpad") == 0) {
-        act = CRUOR_ACT_SCRATCHPAD;
-        if (!*arg) arg = "default";
-    }
-    else if (strcasecmp(act_str, "sticky") == 0) act = CRUOR_ACT_STICKY;
-    else if (strcasecmp(act_str, "resize_mode") == 0) act = CRUOR_ACT_RESIZE_MODE;
     else if (strcasecmp(act_str, "output_focus_next") == 0) act = CRUOR_ACT_OUTPUT_FOCUS_NEXT;
     else if (strcasecmp(act_str, "output_move_next") == 0) act = CRUOR_ACT_OUTPUT_MOVE_NEXT;
     else if (strcasecmp(act_str, "kb_next") == 0) act = CRUOR_ACT_KB_NEXT;
-    else if (strcasecmp(act_str, "theme_next") == 0) act = CRUOR_ACT_THEME_NEXT;
     else if (strcasecmp(act_str, "ws") == 0) {
         act = CRUOR_ACT_WS;
         ws_idx = atoi(arg) - 1;
@@ -252,6 +256,7 @@ static void parse_bind_line(struct cruor_config *cfg, char *rhs) {
         ws_idx = atoi(arg) - 1;
         if (ws_idx < 0 || ws_idx >= 6) return;
     } else {
+        fprintf(stderr, "cruorwm config: unknown bind action: %s\n", act_str);
         return;
     }
     add_or_replace_bind(cfg, uses_main, mods, sym, act, ws_idx, arg);
@@ -266,25 +271,28 @@ static void parse_rule_line(struct cruor_config *cfg, char *rhs) {
     char *flags = trim_ws(c + 1);
     if (!*match || !*flags) return;
 
-    struct cruor_window_rule *r = &cfg->rules[cfg->n_rules++];
-    memset(r, 0, sizeof(*r));
-    r->ws_idx = -1;
-    snprintf(r->match, sizeof(r->match), "%s", match);
+    struct cruor_window_rule tmp = {0};
+    tmp.ws_idx = -1;
+    snprintf(tmp.match, sizeof(tmp.match), "%s", match);
 
     char *save = NULL;
     for (char *tok = strtok_r(flags, "|,", &save); tok; tok = strtok_r(NULL, "|,", &save)) {
         char *t = trim_ws(tok);
-        if (strcasecmp(t, "float") == 0) r->set_float = true;
-        else if (strcasecmp(t, "tile") == 0) r->set_tile = true;
-        else if (strcasecmp(t, "fullscreen") == 0) r->set_fullscreen = true;
-        else if (strcasecmp(t, "center") == 0) r->set_center = true;
-        else if (strcasecmp(t, "sticky") == 0) r->set_sticky = true;
-        else if (strcasecmp(t, "no_border") == 0) r->set_no_border = true;
-        else if (strncasecmp(t, "ws ", 3) == 0) {
+        if (strcasecmp(t, "float") == 0) { tmp.set_float = true; tmp.set_tile = false; }
+        else if (strcasecmp(t, "tile") == 0) { tmp.set_tile = true; tmp.set_float = false; }
+        else if (strcasecmp(t, "fullscreen") == 0) tmp.set_fullscreen = true;
+        else if (strcasecmp(t, "center") == 0) tmp.set_center = true;
+        else if (strcasecmp(t, "no_border") == 0) tmp.set_no_border = true;
+        else if (strncasecmp(t, "ws", 2) == 0 && (t[2] == ' ' || t[2] == '\t')) {
             int w = atoi(t + 3) - 1;
-            if (w >= 0 && w < 6) r->ws_idx = w;
+            if (w >= 0 && w < 6) tmp.ws_idx = w;
         }
     }
+    if (!tmp.set_float && !tmp.set_tile && !tmp.set_fullscreen &&
+        !tmp.set_center && !tmp.set_no_border && tmp.ws_idx < 0) {
+        return;
+    }
+    cfg->rules[cfg->n_rules++] = tmp;
 }
 
 static void parse_output_line(struct cruor_config *cfg, char *rhs) {
@@ -296,17 +304,28 @@ static void parse_output_line(struct cruor_config *cfg, char *rhs) {
         parts[np++] = trim_ws(tok);
     }
     if (np < 1 || !*parts[0]) return;
-    struct cruor_output_rule *o = &cfg->output_rules[cfg->n_output_rules++];
+    int idx = -1;
+    for (int i = 0; i < cfg->n_output_rules; i++) {
+        if (strcmp(cfg->output_rules[i].name, parts[0]) == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0) idx = cfg->n_output_rules++;
+    struct cruor_output_rule *o = &cfg->output_rules[idx];
     memset(o, 0, sizeof(*o));
     o->scale = 1.0f;
     snprintf(o->name, sizeof(o->name), "%s", parts[0]);
     if (np >= 2) {
         int w = 0, h = 0;
-        double hz = 0.0;
-        if (sscanf(parts[1], "%dx%d@%lf", &w, &h, &hz) >= 2) {
+        const char *at = strchr(parts[1], '@');
+        if (sscanf(parts[1], "%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
             o->width = w;
             o->height = h;
-            o->refresh_mhz = (hz > 0.0) ? (int)(hz * 1000.0 + 0.5) : 0;
+            if (at) {
+                double hz = parse_float_c(at + 1);
+                o->refresh_mhz = (hz > 0.0) ? (int)(hz * 1000.0 + 0.5) : 0;
+            }
         }
     }
     if (np >= 3) {
@@ -318,7 +337,7 @@ static void parse_output_line(struct cruor_config *cfg, char *rhs) {
         }
     }
     if (np >= 4) {
-        float sc = (float)atof(parts[3]);
+        float sc = (float)parse_float_c(parts[3]);
         if (sc >= 0.5f && sc <= 4.0f) o->scale = sc;
     }
     if (np >= 5 && strcasecmp(parts[4], "vrr") == 0) {
@@ -326,13 +345,32 @@ static void parse_output_line(struct cruor_config *cfg, char *rhs) {
     }
 }
 
+static void strip_inline_comment(char *s) {
+    bool in_sq = false, in_dq = false;
+    for (size_t i = 0; s[i]; i++) {
+        char c = s[i];
+        if (c == '\\' && in_dq && s[i + 1]) {
+            i++;
+            continue;
+        }
+        if (c == '\'' && !in_dq) in_sq = !in_sq;
+        else if (c == '"' && !in_sq) in_dq = !in_dq;
+        else if (c == '#' && !in_sq && !in_dq && i > 0 && isspace((unsigned char)s[i - 1])) {
+            s[i] = '\0';
+            return;
+        }
+    }
+}
+
 static bool parse_config_file(struct cruor_config *cfg, const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) return false;
-    char line[512];
-    while (fgets(line, sizeof(line), f)) {
+    char *line = NULL;
+    size_t cap = 0;
+    while (getline(&line, &cap, f) >= 0) {
         char *p = trim_ws(line);
         if (!*p || *p == '#') continue;
+        strip_inline_comment(p);
         char *eq = strchr(p, '=');
         if (!eq) continue;
         *eq = '\0';
@@ -340,6 +378,8 @@ static bool parse_config_file(struct cruor_config *cfg, const char *path) {
         char *v = trim_ws(eq + 1);
         if (strcasecmp(k, "mod") == 0) {
             cfg->main_mod = parse_main_mod(v);
+        } else if (strcasecmp(k, "default_mode") == 0) {
+            cfg->default_mode = (strcasecmp(v, "float") == 0) ? CRUOR_MODE_FLOAT : CRUOR_MODE_TILE;
         } else if (strcasecmp(k, "repeat_rate") == 0) {
             int r = atoi(v);
             if (r >= 1 && r <= 200) cfg->repeat_rate = r;
@@ -359,7 +399,7 @@ static bool parse_config_file(struct cruor_config *cfg, const char *path) {
         } else if (strcasecmp(k, "swallow_apps") == 0) {
             snprintf(cfg->swallow_apps, sizeof(cfg->swallow_apps), "%s", v);
         } else if (strcasecmp(k, "master_ratio") == 0) {
-            float mr = (float)atof(v);
+            float mr = (float)parse_float_c(v);
             if (mr >= 0.25f && mr <= 0.85f) cfg->master_ratio = mr;
         } else if (strcasecmp(k, "nmaster") == 0) {
             int nm = atoi(v);
@@ -373,7 +413,10 @@ static bool parse_config_file(struct cruor_config *cfg, const char *path) {
         } else if (strcasecmp(k, "tap_to_click") == 0) {
             cfg->tap_to_click = parse_bool_val(v);
         } else if (strcasecmp(k, "accel_speed") == 0) {
-            cfg->accel_speed = atof(v);
+            double sp = parse_float_c(v);
+            if (sp < -1.0) sp = -1.0;
+            if (sp > 1.0) sp = 1.0;
+            cfg->accel_speed = sp;
             cfg->has_accel_speed = true;
         } else if (strcasecmp(k, "xcursor_theme") == 0) {
             snprintf(cfg->xcursor_theme, sizeof(cfg->xcursor_theme), "%s", v);
@@ -397,6 +440,7 @@ static bool parse_config_file(struct cruor_config *cfg, const char *path) {
             }
         }
     }
+    free(line);
     fclose(f);
     return true;
 }

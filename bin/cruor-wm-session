@@ -1,11 +1,16 @@
 #!/bin/sh
 set -eu
 
+UID_NUM="$(id -u)"
 if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
-    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+    export XDG_RUNTIME_DIR="/run/user/${UID_NUM}"
     if [ ! -d "$XDG_RUNTIME_DIR" ]; then
         if ! (mkdir -p "$XDG_RUNTIME_DIR" && chmod 0700 "$XDG_RUNTIME_DIR") 2>/dev/null; then
-            export XDG_RUNTIME_DIR="/tmp/cruor-runtime-$(id -u)"
+            export XDG_RUNTIME_DIR="/tmp/cruor-runtime-${UID_NUM}"
+            if [ -e "$XDG_RUNTIME_DIR" ] && { [ -L "$XDG_RUNTIME_DIR" ] || [ ! -O "$XDG_RUNTIME_DIR" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; }; then
+                echo "cruor-wm-session: insecure runtime dir $XDG_RUNTIME_DIR" >&2
+                exit 1
+            fi
             mkdir -p "$XDG_RUNTIME_DIR"
             chmod 0700 "$XDG_RUNTIME_DIR"
         fi
@@ -32,17 +37,75 @@ if [ ! -d "${XDG_CACHE_HOME:-$HOME/.cache}/fontconfig" ] && command -v fc-cache 
     (setsid fc-cache >/dev/null 2>&1 </dev/null &)
 fi
 
-if command -v pipewire >/dev/null 2>&1; then
-    (setsid pipewire >/dev/null 2>&1 </dev/null &)
-fi
-if command -v pipewire-pulse >/dev/null 2>&1; then
-    (setsid pipewire-pulse >/dev/null 2>&1 </dev/null &)
-fi
-if command -v wireplumber >/dev/null 2>&1; then
-    (setsid sh -c 'sleep 0.4; exec wireplumber' >/dev/null 2>&1 </dev/null &)
+run_startup() {
+    UID_NUM="$(id -u)"
+    if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+        dbus-update-activation-environment \
+            WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE \
+            QT_QPA_PLATFORMTHEME QT_QPA_PLATFORM SDL_VIDEODRIVER MOZ_ENABLE_WAYLAND \
+            CRUORWM_SOCK XCURSOR_THEME XCURSOR_SIZE >/dev/null 2>&1 || true
+    fi
+    ensure_audio_proc() {
+        proc="$1"
+        command -v "$proc" >/dev/null 2>&1 || return 0
+        if [ "$proc" = "pipewire" ] && [ -S "${XDG_RUNTIME_DIR}/pipewire-0" ]; then
+            return 0
+        fi
+        pids="$(pgrep -u "$UID_NUM" -x "$proc" 2>/dev/null || true)"
+        if [ -n "$pids" ]; then
+            for p in $pids; do
+                if [ -r "/proc/$p/environ" ]; then
+                    cur_rt="$(tr '\0' '\n' < "/proc/$p/environ" | sed -n 's/^XDG_RUNTIME_DIR=//p' | head -n1)"
+                    if [ "$cur_rt" = "$XDG_RUNTIME_DIR" ]; then
+                        return 0
+                    fi
+                fi
+            done
+        fi
+        if [ "$proc" = "wireplumber" ]; then
+            (setsid sh -c '
+                sock="${XDG_RUNTIME_DIR}/pipewire-0"
+                i=0
+                while [ ! -S "$sock" ] && [ "$i" -lt 20 ]; do
+                    sleep 0.1
+                    i=$((i + 1))
+                done
+                exec wireplumber
+            ' >/dev/null 2>&1 </dev/null &)
+        else
+            (setsid "$proc" >/dev/null 2>&1 </dev/null &)
+        fi
+    }
+    ensure_audio_proc pipewire
+    ensure_audio_proc pipewire-pulse
+    ensure_audio_proc wireplumber
+    sock="${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY:-wayland-0}"
+    supervise() {
+        bin="$1"
+        tries=0
+        while [ "$tries" -lt 10 ]; do
+            [ -S "$sock" ] || exit 0
+            "$bin"
+            rc=$?
+            [ "$rc" -eq 0 ] && exit 0
+            [ -S "$sock" ] || exit 0
+            tries=$((tries + 1))
+            sleep 1
+        done
+    }
+    if command -v mako >/dev/null 2>&1; then
+        (supervise mako &)
+    fi
+    supervise /usr/bin/cruorbar
+}
+
+if [ "${1:-}" = "--startup" ]; then
+    run_startup
+    exit 0
 fi
 
-STARTUP='sh -c "if command -v dbus-update-activation-environment >/dev/null 2>&1; then dbus-update-activation-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE QT_QPA_PLATFORMTHEME >/dev/null 2>&1 || true; fi; if command -v mako >/dev/null 2>&1; then (setsid mako >/dev/null 2>&1 </dev/null &); fi; exec /usr/bin/cruorbar"'
+STARTUP="/usr/bin/cruor-wm-session --startup"
+
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
     exec dbus-run-session -- /usr/bin/cruorwm -s "$STARTUP"
 fi

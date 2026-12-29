@@ -10,34 +10,31 @@
 #define CRUOR_MAX_OUTPUT_RULES 16
 #define CRUOR_MAX_EXEC_ONCE 32
 
+enum cruor_ws_mode {
+    CRUOR_MODE_TILE = 0,
+    CRUOR_MODE_FLOAT = 1,
+};
+
 enum cruor_action {
     CRUOR_ACT_NONE = 0,
     CRUOR_ACT_EXEC,
     CRUOR_ACT_CLOSE,
     CRUOR_ACT_RELOAD,
     CRUOR_ACT_EXIT,
+    CRUOR_ACT_TOGGLE_MODE,
     CRUOR_ACT_TOGGLE_FLOAT,
     CRUOR_ACT_FULLSCREEN,
+    CRUOR_ACT_MAXIMIZE,
     CRUOR_ACT_FOCUS_NEXT,
     CRUOR_ACT_FOCUS_PREV,
     CRUOR_ACT_MASTER_PROMOTE,
     CRUOR_ACT_MASTER_GROW,
     CRUOR_ACT_MASTER_SHRINK,
-    CRUOR_ACT_NMASTER_INC,
-    CRUOR_ACT_NMASTER_DEC,
-    CRUOR_ACT_LAYOUT_CYCLE,
-    CRUOR_ACT_SCROLL_LEFT,
-    CRUOR_ACT_SCROLL_RIGHT,
-    CRUOR_ACT_OVERVIEW,
-    CRUOR_ACT_SCRATCHPAD,
-    CRUOR_ACT_STICKY,
-    CRUOR_ACT_RESIZE_MODE,
     CRUOR_ACT_OUTPUT_FOCUS_NEXT,
     CRUOR_ACT_OUTPUT_MOVE_NEXT,
     CRUOR_ACT_KB_NEXT,
     CRUOR_ACT_WS,
     CRUOR_ACT_MOVE_WS,
-    CRUOR_ACT_THEME_NEXT,
 };
 
 struct cruor_keybind {
@@ -55,7 +52,6 @@ struct cruor_window_rule {
     bool set_tile;
     bool set_fullscreen;
     bool set_center;
-    bool set_sticky;
     bool set_no_border;
     int ws_idx; /* -1 = unchanged */
 };
@@ -72,6 +68,7 @@ struct cruor_output_rule {
 
 struct cruor_config {
     uint32_t main_mod;
+    enum cruor_ws_mode default_mode;
     int repeat_rate;
     int repeat_delay;
     bool focus_follows_mouse;

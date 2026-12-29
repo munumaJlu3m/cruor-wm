@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build pkg-config gcc \
+            wayland-protocols libwayland-dev \
+            libwlroots-0.18-dev || true
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libcairo2-dev libpango1.0-dev \
+            libpixman-1-dev libdrm-dev libinput-dev libdbus-1-dev \
+            python3
+
+      - name: Validate shell and Python scripts
+        run: |
+          sh -n bin/cruor-theme bin/cruor-wm-session bin/cruor-browser
+          python3 -m py_compile bin/cruor-wallpaper bin/cruor-settings
+
+      - name: Configure and compile (when wlroots-0.20 is available)
+        run: |
+          if pkg-config --exists wlroots-0.20; then
+            meson setup build --prefix=/usr --buildtype=debugoptimized -Dc_args='-Wall -Wextra'
+            meson compile -C build
+            timeout 10 env WLR_BACKENDS=headless WLR_RENDERER=pixman XDG_RUNTIME_DIR=/tmp/cruor-ci \
+              sh -c 'mkdir -p "$XDG_RUNTIME_DIR" && chmod 0700 "$XDG_RUNTIME_DIR" && ./build/cruorwm & PID=$!; sleep 1; WAYLAND_DISPLAY=wayland-0 ./build/cruorbar & BPID=$!; sleep 1; ./build/cruorctl outputs; ./build/cruorctl reload; kill -0 "$BPID"; kill -TERM "$BPID" "$PID"; wait "$PID"; rc=$?; wait "$BPID" 2>/dev/null || true; exit "$rc"'
+          else
+            echo "wlroots-0.20 not packaged on runner; skipping native compile"
+          fi

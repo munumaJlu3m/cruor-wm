@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Cruor Theme
+Comment=Switch CruorLinux desktop color theme
+Exec=sh -c 'th="$(cruor-theme list | fuzzel --dmenu -p "Theme> ")" && [ -n "$th" ] && cruor-theme "$th"'
+Icon=x-office-drawing
+Terminal=false
+Type=Application
+Categories=Settings;DesktopSettings;
