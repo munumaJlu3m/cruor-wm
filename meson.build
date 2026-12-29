@@ -1,5 +1,5 @@
 project('cruor-wm', 'c',
-  version: '0.7.2',
+  version: '0.7.3',
   license: 'MIT',
   default_options: [
     'c_std=c99',
@@ -63,6 +63,17 @@ output_power_server_header = custom_target('wlr-output-power-management-unstable
   output: 'wlr-output-power-management-unstable-v1-protocol.h',
   command: [wayland_scanner, 'server-header', '@INPUT@', '@OUTPUT@'],
 )
+viewporter_xml = join_paths(wayland_protos.get_variable('pkgdatadir'), 'stable', 'viewporter', 'viewporter.xml')
+viewporter_client_header = custom_target('viewporter-client-protocol.h',
+  input: viewporter_xml,
+  output: 'viewporter-client-protocol.h',
+  command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+)
+viewporter_code = custom_target('viewporter-protocol.c',
+  input: viewporter_xml,
+  output: 'viewporter-protocol.c',
+  command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
+)
 
 xwayland_opt = get_option('xwayland')
 cc = meson.get_compiler('c')
@@ -89,7 +100,7 @@ executable('cruorwm',
   install: true,
 )
 
-bar_srcs = ['src/cruorbar.c', 'src/theme.c', layer_shell_client_header, layer_shell_code, xdg_shell_header, xdg_shell_code]
+bar_srcs = ['src/cruorbar.c', 'src/theme.c', layer_shell_client_header, layer_shell_code, xdg_shell_header, xdg_shell_code, viewporter_client_header, viewporter_code]
 bar_deps = [wayland_client, cairo, pangocairo]
 bar_c_args = []
 if dbus.found()

@@ -240,9 +240,17 @@ def _decode_png_rgb(data: bytes) -> tuple[int, int, bytes]:
     bpp = channels * bytes_per_sample
     stride = w * bpp
     expected = (stride + 1) * h
-    raw = zlib.decompress(bytes(idat))
+    if expected > 160 * 1024 * 1024:
+        raise RuntimeError(f"PNG decoded buffer too large ({expected // (1024 * 1024)} MiB)")
+    dobj = zlib.decompressobj()
+    raw = dobj.decompress(bytes(idat), expected + 1)
+    if dobj.unconsumed_tail or len(raw) > expected:
+        raise RuntimeError("PNG decompressed stream exceeds expected size")
+    raw += dobj.flush()
     if len(raw) < expected:
         raise RuntimeError("Truncated PNG pixel stream")
+    if len(raw) > expected:
+        raise RuntimeError("PNG decompressed stream exceeds expected size")
 
     recon = bytearray(h * stride)
     for y in range(h):
@@ -578,7 +586,8 @@ def _extract_palette_theme(src: Path) -> None:
     tdir = CFG_HOME / "cruor-wm" / "themes"
     tdir.mkdir(parents=True, exist_ok=True)
     tfile = tdir / "wallpaper.conf"
-    tfile.write_text(
+    _atomic_write(
+        tfile,
         f"name = wallpaper\n"
         f"bg = {hx(bg)}\n"
         f"bar_bg = {hx(bar_bg)}\n"
@@ -591,7 +600,6 @@ def _extract_palette_theme(src: Path) -> None:
         f"gap = 8\n"
         f"border_width = 2\n"
         f"bar_height = 28\n",
-        encoding="utf-8",
     )
     if shutil.which("cruor-theme"):
         subprocess.run(["cruor-theme", "wallpaper"], check=False)

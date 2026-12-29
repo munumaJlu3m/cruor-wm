@@ -3,6 +3,7 @@
 
 #include "cruorbar_sni.h"
 #include "theme.h"
+#include "viewporter-client-protocol.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 
 #include <cairo/cairo.h>
@@ -152,6 +153,7 @@ struct bar_state {
     struct wl_pointer *pointer;
     struct wl_keyboard *keyboard;
     struct zwlr_layer_shell_v1 *layer_shell;
+    struct wp_viewporter *viewporter;
 
     struct bar_output *outputs[MAX_OUTPUTS];
     int n_outputs;
@@ -163,6 +165,7 @@ struct bar_state {
     struct shm_slot pop_bg_slot;
     struct wl_surface *pop_bg_surface;
     struct zwlr_layer_surface_v1 *pop_bg_layer;
+    struct wp_viewport *pop_bg_viewport;
     int pop_bg_w, pop_bg_h;
     bool pop_bg_configured;
     struct bar_output *pop_output;
@@ -1672,19 +1675,21 @@ static void render_horizontal(struct bar_output *bo, cairo_t *cr, PangoLayout *l
             draw_text_centered(cr, layout, obuf, ox, 0, ow, bo->height, st->theme.fg_hex);
             return;
         }
-        double ow = bo->width - x - 12.0;
-        if (ow > 168.0) ow = 168.0;
-        if (ow >= 54.0) {
-            double ox = bo->width - 10.0 - ow;
-            set_hex_src(cr, st->theme.surface_hex, 1.0);
-            cairo_rectangle(cr, ox, 3, ow, bo->height - 6);
+        double avail_osd = bo->width - x - 12.0;
+        if (avail_osd >= 54.0) {
+            set_hex_src(cr, st->theme.bar_bg_hex, 1.0);
+            cairo_rectangle(cr, x, 0, bo->width - x, bo->height);
             cairo_fill(cr);
             set_hex_src(cr, st->theme.border_inactive_hex, 1.0);
-            cairo_set_line_width(cr, 1.0);
-            cairo_rectangle(cr, ox + 0.5, 3.5, ow - 1.0, bo->height - 7.0);
-            cairo_stroke(cr);
+            cairo_rectangle(cr, x, is_top ? bo->height - 1 : 0, bo->width - x, 1);
+            cairo_fill(cr);
+            double ow = (avail_osd >= 180.0) ? 180.0 : avail_osd;
+            double ox = x + (bo->width - x - ow) * 0.5;
+            set_hex_src(cr, st->theme.surface_hex, 1.0);
+            cairo_rectangle(cr, ox, 4, ow, bo->height - 8);
+            cairo_fill(cr);
             set_hex_src(cr, st->theme.accent_hex, 1.0);
-            cairo_rectangle(cr, ox + 1.0, bo->height - 5, (ow - 2.0) * ((double)pct / 100.0), 2);
+            cairo_rectangle(cr, ox, bo->height - 4, ow * ((double)pct / 100.0), 2);
             cairo_fill(cr);
             char obuf[64];
             if (ow >= 116.0) snprintf(obuf, sizeof(obuf), "%s %d%%", st->osd_label, pct);
@@ -2027,6 +2032,10 @@ static void close_popup(struct bar_state *st) {
         st->pop_surface = NULL;
     }
     free_slot(&st->pop_slot);
+    if (st->pop_bg_viewport) {
+        wp_viewport_destroy(st->pop_bg_viewport);
+        st->pop_bg_viewport = NULL;
+    }
     if (st->pop_bg_layer) {
         zwlr_layer_surface_v1_destroy(st->pop_bg_layer);
         st->pop_bg_layer = NULL;
@@ -2293,14 +2302,16 @@ static void pop_bg_configure(void *data, struct zwlr_layer_surface_v1 *ls,
                              uint32_t serial, uint32_t w, uint32_t h) {
     struct bar_state *st = data;
     zwlr_layer_surface_v1_ack_configure(ls, serial);
-    if (w == 0 || h == 0 || !st->pop_bg_surface) return;
-    if ((uint64_t)w * (uint64_t)h > 8192ULL * 4320ULL) return;
+    if (!st->pop_bg_surface || w == 0 || h == 0) return;
     st->pop_bg_w = (int)w;
     st->pop_bg_h = (int)h;
     st->pop_bg_configured = true;
-    int stride = st->pop_bg_w * 4;
-    size_t sz = (size_t)stride * (size_t)st->pop_bg_h;
-    if (st->pop_bg_slot.width != st->pop_bg_w || st->pop_bg_slot.height != st->pop_bg_h || !st->pop_bg_slot.buf) {
+    int bw = st->viewporter ? 1 : st->pop_bg_w;
+    int bh = st->viewporter ? 1 : st->pop_bg_h;
+    if (!st->viewporter && (uint64_t)w * (uint64_t)h > 8192ULL * 4320ULL) return;
+    int stride = bw * 4;
+    size_t sz = (size_t)stride * (size_t)bh;
+    if (st->pop_bg_slot.width != bw || st->pop_bg_slot.height != bh || !st->pop_bg_slot.buf) {
         free_slot(&st->pop_bg_slot);
         int fd = create_shm_file(sz);
         if (fd < 0) return;
@@ -2309,18 +2320,28 @@ static void pop_bg_configure(void *data, struct zwlr_layer_surface_v1 *ls,
         memset(mem, 0, sz);
         struct wl_shm_pool *pool = wl_shm_create_pool(st->shm, fd, (int32_t)sz);
         if (!pool) { munmap(mem, sz); close(fd); return; }
-        struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, st->pop_bg_w, st->pop_bg_h, stride, WL_SHM_FORMAT_ARGB8888);
+        struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, bw, bh, stride, WL_SHM_FORMAT_ARGB8888);
         wl_shm_pool_destroy(pool);
         close(fd);
         if (!buf) { munmap(mem, sz); return; }
         st->pop_bg_slot.buf = buf;
         st->pop_bg_slot.data = mem;
         st->pop_bg_slot.size = sz;
-        st->pop_bg_slot.width = st->pop_bg_w;
-        st->pop_bg_slot.height = st->pop_bg_h;
+        st->pop_bg_slot.width = bw;
+        st->pop_bg_slot.height = bh;
+    }
+    if (st->viewporter) {
+        if (!st->pop_bg_viewport) {
+            st->pop_bg_viewport = wp_viewporter_get_viewport(st->viewporter, st->pop_bg_surface);
+        }
+        if (st->pop_bg_viewport) {
+            wp_viewport_set_source(st->pop_bg_viewport, wl_fixed_from_int(0), wl_fixed_from_int(0),
+                                   wl_fixed_from_int(1), wl_fixed_from_int(1));
+            wp_viewport_set_destination(st->pop_bg_viewport, st->pop_bg_w, st->pop_bg_h);
+        }
     }
     wl_surface_attach(st->pop_bg_surface, st->pop_bg_slot.buf, 0, 0);
-    wl_surface_damage_buffer(st->pop_bg_surface, 0, 0, st->pop_bg_w, st->pop_bg_h);
+    wl_surface_damage_buffer(st->pop_bg_surface, 0, 0, bw, bh);
     wl_surface_commit(st->pop_bg_surface);
 }
 static void pop_bg_closed(void *data, struct zwlr_layer_surface_v1 *ls) {
@@ -2373,7 +2394,7 @@ static void toggle_popup(struct bar_state *st, struct bar_output *bo, enum popup
     }
     st->pop_w = pw;
     st->pop_h = ph;
-    if (bo && (uint64_t)(bo->out_w > 0 ? bo->out_w : 1920) * (uint64_t)(bo->out_h > 0 ? bo->out_h : 1080) <= 8192ULL * 4320ULL) {
+    if (bo && (st->viewporter || (uint64_t)(bo->out_w > 0 ? bo->out_w : 1920) * (uint64_t)(bo->out_h > 0 ? bo->out_h : 1080) <= 8192ULL * 4320ULL)) {
         st->pop_bg_surface = wl_compositor_create_surface(st->compositor);
         st->pop_bg_layer = zwlr_layer_shell_v1_get_layer_surface(
             st->layer_shell, st->pop_bg_surface, bo->wl_output,
@@ -2855,6 +2876,8 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
         st->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
     } else if (strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
         st->layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, 1);
+    } else if (strcmp(iface, wp_viewporter_interface.name) == 0) {
+        st->viewporter = wl_registry_bind(reg, name, &wp_viewporter_interface, 1);
     } else if (strcmp(iface, wl_seat_interface.name) == 0) {
         if (!st->seat) {
             st->seat = wl_registry_bind(reg, name, &wl_seat_interface, ver < 5 ? ver : 5);
@@ -3240,6 +3263,7 @@ int main(void) {
     if (st.pointer) wl_pointer_destroy(st.pointer);
     if (st.keyboard) wl_keyboard_destroy(st.keyboard);
     if (st.seat) wl_seat_destroy(st.seat);
+    if (st.viewporter) wp_viewporter_destroy(st.viewporter);
     if (st.layer_shell) zwlr_layer_shell_v1_destroy(st.layer_shell);
     if (st.shm) wl_shm_destroy(st.shm);
     if (st.compositor) wl_compositor_destroy(st.compositor);

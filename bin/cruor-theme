@@ -505,7 +505,7 @@ EOF
         "separator-color=$(hex_to_rgba_no_hash "$surface" ff)" \
         "layout-bg-color=00000000" \
         "layout-border-color=00000000" \
-        "layout-text-color=$(hex_to_rgba_no_hash "${fg_dim:-$fg}" ff)"
+        "layout-text-color=$(hex_to_rgba_no_hash "$fg" ff)"
 
     cat > "$BTOP_CFG/cruor.theme" <<EOF
 theme[main_bg]="${bg}"

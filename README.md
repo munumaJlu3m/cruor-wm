@@ -4,7 +4,7 @@ Minimalist Wayland compositor (`cruorwm`), configurable layer-shell bar (`cruorb
 
 ## Version
 
-`v0.7.2`
+`v0.7.3`
 
 ## Highlights
 
