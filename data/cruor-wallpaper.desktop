@@ -2,7 +2,7 @@
 Name=Cruor Wallpaper
 Comment=Pick and apply desktop wallpaper
 Exec=cruor-wallpaper --pick
-Icon=image-x-generic
+Icon=cruor-wallpaper
 Terminal=false
 Type=Application
 Categories=Settings;DesktopSettings;

@@ -75,7 +75,6 @@
 #include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
-#include <wlr/types/wlr_xdg_toplevel_icon_v1.h>
 #include <wlr/util/box.h>
 #include <wlr/util/edges.h>
 #include <wlr/util/log.h>
@@ -94,6 +93,7 @@
 #define NUM_WORKSPACES 6
 #define MAX_IPC_CLIENTS 32
 #define IPC_BUF_CAP 1024
+#define MAX_IPC_OUTBUF (256 * 1024)
 #define CRUOR_TITLEBAR_H 26
 #define CRUOR_BTN_W 28
 
@@ -337,6 +337,8 @@ struct cruor_server {
     int wallpaper_w, wallpaper_h;
     char wallpaper_path[256];
     char wallpaper_mode[16];
+    bool wall_ipc_override;
+    bool wall_out_ipc_override;
     struct timespec wallpaper_mtime;
     off_t wallpaper_size;
     ino_t wallpaper_ino;
@@ -354,7 +356,6 @@ struct cruor_server {
     struct wlr_cursor_shape_manager_v1 *cursor_shape_mgr;
     struct wl_listener cursor_shape_req;
 
-    struct wlr_xdg_toplevel_icon_manager_v1 *toplevel_icon_mgr;
     struct wlr_foreign_toplevel_manager_v1 *foreign_toplevel_mgr;
 
     struct wlr_ext_workspace_manager_v1 *ext_ws_mgr;
@@ -476,6 +477,10 @@ struct cruor_server {
     char ipc_bufs[MAX_IPC_CLIENTS][IPC_BUF_CAP];
     size_t ipc_lens[MAX_IPC_CLIENTS];
     bool ipc_discard[MAX_IPC_CLIENTS];
+    char *ipc_outbuf[MAX_IPC_CLIENTS];
+    size_t ipc_outlen[MAX_IPC_CLIENTS];
+    size_t ipc_outoff[MAX_IPC_CLIENTS];
+    size_t ipc_outcap[MAX_IPC_CLIENTS];
 
     struct wl_event_source *sig_hup;
     struct wl_event_source *sig_term;
@@ -485,7 +490,7 @@ static void arrange_output_views(struct cruor_output *out);
 static void arrange_output(struct cruor_output *output);
 static void focus_view(struct cruor_view *view);
 static void broadcast_ipc(struct cruor_server *server);
-static void send_ipc_line(int fd, const char *line);
+static void send_ipc_line(struct cruor_server *server, int fd, const char *line);
 static void update_output_manager_config(struct cruor_server *server);
 static void sync_ext_workspaces(struct cruor_output *out);
 static void deactivate_constraint(struct cruor_server *server);
@@ -1708,11 +1713,15 @@ static void reload_theme(struct cruor_server *server) {
     float prev_mr = server->config.master_ratio;
     cruor_theme_load(&server->theme);
     cruor_config_load(&server->config);
-    if (!server->theme.wallpaper[0] && prev_wall[0]) {
+    if (server->theme.wallpaper[0]) {
+        server->wall_ipc_override = false;
+    } else if (server->wall_ipc_override && prev_wall[0]) {
         memcpy(server->theme.wallpaper, prev_wall, sizeof(prev_wall));
         memcpy(server->theme.wallpaper_mode, prev_wall_mode, sizeof(prev_wall_mode));
     }
-    if (server->theme.n_wall_outputs == 0 && prev_n_wo > 0) {
+    if (server->theme.n_wall_outputs > 0) {
+        server->wall_out_ipc_override = false;
+    } else if (server->wall_out_ipc_override && prev_n_wo > 0) {
         server->theme.n_wall_outputs = prev_n_wo;
         memcpy(server->theme.wall_outputs, prev_wo, sizeof(prev_wo));
     }
@@ -1807,39 +1816,79 @@ static void reload_theme(struct cruor_server *server) {
     if (server->output_mgr) update_output_manager_config(server);
     reconfigure_lock_surfaces(server);
     for (int i = 0; i < MAX_IPC_CLIENTS; i++) {
-        if (server->ipc_clients[i] >= 0) send_ipc_line(server->ipc_clients[i], "RELOAD\n");
+        if (server->ipc_clients[i] >= 0) send_ipc_line(server, server->ipc_clients[i], "RELOAD\n");
     }
     broadcast_ipc(server);
 }
 
-static void send_ipc_line(int fd, const char *line) {
-    if (fd < 0) return;
+static void drop_ipc_client(struct cruor_server *server, int slot);
+
+static void send_ipc_slot(struct cruor_server *server, int slot, const char *line) {
+    if (slot < 0 || slot >= MAX_IPC_CLIENTS || server->ipc_clients[slot] < 0 || !line) return;
+    int fd = server->ipc_clients[slot];
     size_t len = strlen(line);
+    if (len == 0) return;
+
     size_t off = 0;
-    int retries = 0;
-    while (off < len) {
-        ssize_t n = send(fd, line + off, len - off, MSG_NOSIGNAL);
-        if (n > 0) {
-            off += (size_t)n;
-            retries = 0;
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && retries < 20) {
-            struct pollfd pfd = {.fd = fd, .events = POLLOUT};
-            int pr = poll(&pfd, 1, 5);
-            if (pr >= 0) {
-                retries++;
+    if (server->ipc_outlen[slot] == 0) {
+        while (off < len) {
+            ssize_t n = send(fd, line + off, len - off, MSG_NOSIGNAL);
+            if (n > 0) {
+                off += (size_t)n;
                 continue;
             }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            drop_ipc_client(server, slot);
+            return;
         }
-        break;
+        if (off >= len) return;
+    }
+
+    size_t rem = len - off;
+    size_t cur = server->ipc_outlen[slot] - server->ipc_outoff[slot];
+    if (cur + rem > MAX_IPC_OUTBUF) {
+        drop_ipc_client(server, slot);
+        return;
+    }
+    if (server->ipc_outoff[slot] > 0 && server->ipc_outlen[slot] + rem > server->ipc_outcap[slot]) {
+        memmove(server->ipc_outbuf[slot], server->ipc_outbuf[slot] + server->ipc_outoff[slot], cur);
+        server->ipc_outoff[slot] = 0;
+        server->ipc_outlen[slot] = cur;
+    }
+    size_t need = server->ipc_outlen[slot] + rem;
+    if (need > server->ipc_outcap[slot]) {
+        size_t ncap = server->ipc_outcap[slot] ? server->ipc_outcap[slot] : 1024;
+        while (ncap < need && ncap < MAX_IPC_OUTBUF) ncap *= 2;
+        if (ncap > MAX_IPC_OUTBUF) ncap = MAX_IPC_OUTBUF;
+        char *nb = realloc(server->ipc_outbuf[slot], ncap);
+        if (!nb) {
+            drop_ipc_client(server, slot);
+            return;
+        }
+        server->ipc_outbuf[slot] = nb;
+        server->ipc_outcap[slot] = ncap;
+    }
+    memcpy(server->ipc_outbuf[slot] + server->ipc_outlen[slot], line + off, rem);
+    server->ipc_outlen[slot] += rem;
+    if (server->ipc_client_srcs[slot]) {
+        wl_event_source_fd_update(server->ipc_client_srcs[slot], WL_EVENT_READABLE | WL_EVENT_WRITABLE);
+    }
+}
+
+static void send_ipc_line(struct cruor_server *server, int fd, const char *line) {
+    if (fd < 0) return;
+    for (int i = 0; i < MAX_IPC_CLIENTS; i++) {
+        if (server->ipc_clients[i] == fd) {
+            send_ipc_slot(server, i, line);
+            return;
+        }
     }
 }
 
 static void broadcast_ipc_raw(struct cruor_server *server, const char *line) {
     for (int i = 0; i < MAX_IPC_CLIENTS; i++) {
-        if (server->ipc_clients[i] >= 0) send_ipc_line(server->ipc_clients[i], line);
+        if (server->ipc_clients[i] >= 0) send_ipc_slot(server, i, line);
     }
 }
 
@@ -1960,6 +2009,19 @@ static void broadcast_ipc(struct cruor_server *server) {
     wl_list_for_each(out, &server->outputs, link) {
         format_outstate_line(out, buf, sizeof(buf));
         if (buf[0]) broadcast_ipc_raw(server, buf);
+        int min_cnt = 0;
+        struct cruor_view *mv;
+        wl_list_for_each(mv, &server->views, link) {
+            if (mv->mapped && !mv->override_redirect && mv->minimized &&
+                mv->output == out && mv->workspace == out->current_ws) {
+                min_cnt++;
+            }
+        }
+        char ntok[64];
+        sanitize_token(out->wlr_output->name, ntok, sizeof(ntok));
+        char mbuf[128];
+        snprintf(mbuf, sizeof(mbuf), "MIN %s %d\n", ntok[0] ? ntok : "default", min_cnt);
+        broadcast_ipc_raw(server, mbuf);
     }
 }
 
@@ -3301,6 +3363,7 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
                 if (!v->maximized) clamp_float_geom(v, &v->float_geom);
             }
             if (!v->maximized) {
+                clamp_float_geom(v, &v->float_geom);
                 view_configure_geom(v, v->float_geom.x, v->float_geom.y, v->float_geom.width, v->float_geom.height);
             }
             reset_cursor_mode(server);
@@ -4004,6 +4067,22 @@ static int cmp_output_modes_desc(const void *a, const void *b) {
 
 static struct wlr_output_mode *pick_best_output_mode(struct wlr_output *wlr_out) {
     struct wlr_output_mode *pref = wlr_output_preferred_mode(wlr_out);
+    if (pref) {
+        struct wlr_output_mode *best_pref_hz = NULL;
+        struct wlr_output_mode *m;
+        wl_list_for_each(m, &wlr_out->modes, link) {
+            if (m->width != pref->width || m->height != pref->height) continue;
+            if (best_pref_hz && m->refresh <= best_pref_hz->refresh) continue;
+            struct wlr_output_state test;
+            wlr_output_state_init(&test);
+            wlr_output_state_set_enabled(&test, true);
+            wlr_output_state_set_mode(&test, m);
+            bool ok = wlr_output_test_state(wlr_out, &test);
+            wlr_output_state_finish(&test);
+            if (ok) best_pref_hz = m;
+        }
+        if (best_pref_hz) return best_pref_hz;
+    }
     size_t count = (size_t)wl_list_length(&wlr_out->modes);
     if (count == 0) return pref;
     struct wlr_output_mode **list = calloc(count, sizeof(*list));
@@ -5318,7 +5397,7 @@ static void ipc_send_outputs(struct cruor_server *server, int cfd) {
         sb_append_str(&sb, tail);
     }
     sb_append_str(&sb, "]\n");
-    if (sb.data) send_ipc_line(cfd, sb.data);
+    if (sb.data) send_ipc_line(server, cfd, sb.data);
     free(sb.data);
 }
 
@@ -5334,17 +5413,18 @@ static void ipc_send_clients(struct cruor_server *server, int cfd) {
         const char *oname = (v->output && v->output->wlr_output) ? v->output->wlr_output->name : "";
         sb_append_str(&sb, "{\"output\":");
         sb_append_json_str(&sb, oname);
-        char mid[128];
+        char mid[160];
         snprintf(mid, sizeof(mid),
-            ",\"ws\":%d,\"floating\":%s,\"maximized\":%s,\"fullscreen\":%s,\"title\":",
+            ",\"ws\":%d,\"floating\":%s,\"maximized\":%s,\"fullscreen\":%s,\"minimized\":%s,\"title\":",
             v->workspace + 1, view_is_floating(v) ? "true" : "false",
-            v->maximized ? "true" : "false", v->fullscreen ? "true" : "false");
+            v->maximized ? "true" : "false", v->fullscreen ? "true" : "false",
+            v->minimized ? "true" : "false");
         sb_append_str(&sb, mid);
         sb_append_json_str(&sb, view_title(v));
         sb_append_str(&sb, "}");
     }
     sb_append_str(&sb, "]\n");
-    if (sb.data) send_ipc_line(cfd, sb.data);
+    if (sb.data) send_ipc_line(server, cfd, sb.data);
     free(sb.data);
 }
 
@@ -5359,7 +5439,7 @@ static void handle_ipc_cmd(struct cruor_server *server, int cfd, const char *lin
         strcmp(line, "outputs") != 0 &&
         strcmp(line, "clients") != 0 &&
         strcmp(line, "state") != 0) {
-        send_ipc_line(cfd, "ERROR screen locked\n");
+        send_ipc_line(server, cfd, "ERROR screen locked\n");
         return;
     }
     struct cruor_output *out = active_output(server);
@@ -5367,7 +5447,7 @@ static void handle_ipc_cmd(struct cruor_server *server, int cfd, const char *lin
         char *endp = NULL;
         long n = strtol(line + 3, &endp, 10);
         if (endp == line + 3 || n < 1 || n > NUM_WORKSPACES) {
-            send_ipc_line(cfd, "ERROR invalid workspace\n");
+            send_ipc_line(server, cfd, "ERROR invalid workspace\n");
             return;
         }
         while (*endp == ' ') endp++;
@@ -5384,26 +5464,26 @@ static void handle_ipc_cmd(struct cruor_server *server, int cfd, const char *lin
                 }
             }
             if (!target) {
-                send_ipc_line(cfd, "ERROR unknown output\n");
+                send_ipc_line(server, cfd, "ERROR unknown output\n");
                 return;
             }
         }
         if (!target) {
-            send_ipc_line(cfd, "ERROR no active output\n");
+            send_ipc_line(server, cfd, "ERROR no active output\n");
             return;
         }
         switch_workspace_on_output(target, (int)n - 1);
-        send_ipc_line(cfd, "OK\n");
+        send_ipc_line(server, cfd, "OK\n");
     } else if (strncmp(line, "spawn ", 6) == 0) {
         if (!line[6]) {
-            send_ipc_line(cfd, "ERROR empty command\n");
+            send_ipc_line(server, cfd, "ERROR empty command\n");
             return;
         }
         spawn_cmd(server, line + 6);
-        send_ipc_line(cfd, "OK\n");
+        send_ipc_line(server, cfd, "OK\n");
     } else if (strcmp(line, "reload") == 0) {
         reload_theme(server);
-        send_ipc_line(cfd, "OK\n");
+        send_ipc_line(server, cfd, "OK\n");
     } else if (strncmp(line, "wallpaper ", 10) == 0) {
         char argbuf[512];
         snprintf(argbuf, sizeof(argbuf), "%s", line + 10);
@@ -5423,11 +5503,15 @@ static void handle_ipc_cmd(struct cruor_server *server, int cfd, const char *lin
                         i++;
                     }
                 }
+                if (server->theme.n_wall_outputs == 0) server->wall_out_ipc_override = false;
             } else {
                 server->theme.wallpaper[0] = '\0';
+                server->theme.n_wall_outputs = 0;
+                server->wall_ipc_override = false;
+                server->wall_out_ipc_override = false;
             }
             reload_wallpaper(server);
-            send_ipc_line(cfd, "OK\n");
+            send_ipc_line(server, cfd, "OK\n");
         } else {
             char wpath[256] = {0}, wmode[16] = "fill", wout[64] = {0};
             if (*p1 == '"') {
@@ -5447,7 +5531,7 @@ static void handle_ipc_cmd(struct cruor_server *server, int cfd, const char *lin
                 }
                 wpath[wi] = '\0';
                 if (!closed) {
-                    send_ipc_line(cfd, "ERROR unclosed quote in wallpaper command\n");
+                    send_ipc_line(server, cfd, "ERROR unclosed quote in wallpaper command\n");
                     return;
                 }
                 while (*p1 == ' ') p1++;
@@ -5464,11 +5548,11 @@ static void handle_ipc_cmd(struct cruor_server *server, int cfd, const char *lin
                 }
             }
             if (!wpath[0]) {
-                send_ipc_line(cfd, "ERROR missing wallpaper path\n");
+                send_ipc_line(server, cfd, "ERROR missing wallpaper path\n");
                 return;
             }
             if (access(wpath, R_OK) != 0) {
-                send_ipc_line(cfd, "ERROR wallpaper file not found\n");
+                send_ipc_line(server, cfd, "ERROR wallpaper file not found\n");
                 return;
             }
             if (*p1) {
@@ -5484,7 +5568,7 @@ static void handle_ipc_cmd(struct cruor_server *server, int cfd, const char *lin
                 }
             }
             if (!is_valid_wall_mode(wmode)) {
-                send_ipc_line(cfd, "ERROR invalid wallpaper mode\n");
+                send_ipc_line(server, cfd, "ERROR invalid wallpaper mode\n");
                 return;
             }
             if (wout[0]) {
@@ -5494,14 +5578,14 @@ static void handle_ipc_cmd(struct cruor_server *server, int cfd, const char *lin
                     if (co->wlr_output && strcmp(co->wlr_output->name, wout) == 0) { found_out = true; break; }
                 }
                 if (!found_out) {
-                    send_ipc_line(cfd, "ERROR unknown output\n");
+                    send_ipc_line(server, cfd, "ERROR unknown output\n");
                     return;
                 }
             }
             int test_w = 0, test_h = 0;
             struct wlr_buffer *test_buf = load_wallpaper_png(wpath, &test_w, &test_h);
             if (!test_buf) {
-                send_ipc_line(cfd, "ERROR invalid wallpaper image\n");
+                send_ipc_line(server, cfd, "ERROR invalid wallpaper image\n");
                 return;
             }
             wlr_buffer_drop(test_buf);
@@ -5515,58 +5599,123 @@ static void handle_ipc_cmd(struct cruor_server *server, int cfd, const char *lin
                     snprintf(server->theme.wall_outputs[idx].output, sizeof(server->theme.wall_outputs[idx].output), "%s", wout);
                     snprintf(server->theme.wall_outputs[idx].path, sizeof(server->theme.wall_outputs[idx].path), "%s", wpath);
                     snprintf(server->theme.wall_outputs[idx].mode, sizeof(server->theme.wall_outputs[idx].mode), "%s", wmode);
+                    server->wall_out_ipc_override = true;
                 }
             } else {
                 snprintf(server->theme.wallpaper, sizeof(server->theme.wallpaper), "%s", wpath);
                 snprintf(server->theme.wallpaper_mode, sizeof(server->theme.wallpaper_mode), "%s", wmode);
+                server->wall_ipc_override = true;
             }
             reload_wallpaper(server);
-            send_ipc_line(cfd, "OK\n");
+            send_ipc_line(server, cfd, "OK\n");
         }
     } else if (strcmp(line, "toggle_mode") == 0) {
-        if (!out) { send_ipc_line(cfd, "ERROR no active output\n"); return; }
+        if (!out) { send_ipc_line(server, cfd, "ERROR no active output\n"); return; }
         toggle_workspace_mode(out);
-        send_ipc_line(cfd, "OK\n");
+        send_ipc_line(server, cfd, "OK\n");
     } else if (strcmp(line, "toggle_float") == 0) {
         toggle_view_floating(server->focused_view, false);
-        send_ipc_line(cfd, "OK\n");
+        send_ipc_line(server, cfd, "OK\n");
     } else if (strcmp(line, "maximize") == 0) {
         toggle_view_maximize(server->focused_view);
-        send_ipc_line(cfd, "OK\n");
+        send_ipc_line(server, cfd, "OK\n");
+    } else if (strcmp(line, "unminimize") == 0 || strncmp(line, "unminimize ", 11) == 0) {
+        const char *arg = (strncmp(line, "unminimize ", 11) == 0) ? (line + 11) : "";
+        while (*arg == ' ') arg++;
+        bool restored = false;
+        if (strcmp(arg, "all") == 0) {
+            struct cruor_view *v;
+            wl_list_for_each(v, &server->views, link) {
+                if (v->mapped && !v->override_redirect && v->minimized) {
+                    v->minimized = false;
+                    sync_view_layer(v);
+                    restored = true;
+                }
+            }
+            struct cruor_output *co;
+            wl_list_for_each(co, &server->outputs, link) arrange_output_views(co);
+            broadcast_ipc(server);
+        } else if (*arg) {
+            char *endp = NULL;
+            long want = strtol(arg, &endp, 10);
+            if (endp == arg || want < 0) {
+                send_ipc_line(server, cfd, "ERROR invalid unminimize index\n");
+                return;
+            }
+            long idx = 0;
+            struct cruor_view *v;
+            wl_list_for_each(v, &server->views, link) {
+                if (!v->mapped || v->override_redirect) continue;
+                if (idx == want) {
+                    if (v->output && v->output->current_ws != v->workspace) {
+                        switch_workspace_on_output(v->output, v->workspace);
+                    }
+                    v->minimized = false;
+                    sync_view_layer(v);
+                    if (v->output) arrange_output_views(v->output);
+                    focus_view(v);
+                    broadcast_ipc(server);
+                    restored = true;
+                    break;
+                }
+                idx++;
+            }
+        } else {
+            struct cruor_view *target = NULL;
+            struct cruor_view *v;
+            wl_list_for_each(v, &server->views, link) {
+                if (v->mapped && !v->override_redirect && v->minimized) {
+                    if (out && v->output == out && v->workspace == out->current_ws) { target = v; break; }
+                    if (!target) target = v;
+                }
+            }
+            if (target) {
+                if (target->output && target->output->current_ws != target->workspace) {
+                    switch_workspace_on_output(target->output, target->workspace);
+                }
+                target->minimized = false;
+                sync_view_layer(target);
+                if (target->output) arrange_output_views(target->output);
+                focus_view(target);
+                broadcast_ipc(server);
+                restored = true;
+            }
+        }
+        send_ipc_line(server, cfd, restored ? "OK\n" : "ERROR no minimized window\n");
     } else if (strcmp(line, "move_output") == 0) {
         move_focused_to_next_output(server);
-        send_ipc_line(cfd, "OK\n");
+        send_ipc_line(server, cfd, "OK\n");
     } else if (strncmp(line, "focus ", 6) == 0) {
         const char *arg = line + 6;
         if (strcmp(arg, "next") == 0) focus_next_on_output(out, 1);
         else if (strcmp(arg, "prev") == 0) focus_next_on_output(out, -1);
-        else { send_ipc_line(cfd, "ERROR invalid focus direction\n"); return; }
-        send_ipc_line(cfd, "OK\n");
+        else { send_ipc_line(server, cfd, "ERROR invalid focus direction\n"); return; }
+        send_ipc_line(server, cfd, "OK\n");
     } else if (strncmp(line, "layout ", 7) == 0) {
-        if (!out) { send_ipc_line(cfd, "ERROR no active output\n"); return; }
+        if (!out) { send_ipc_line(server, cfd, "ERROR no active output\n"); return; }
         const char *arg = line + 7;
         if (strcmp(arg, "cycle") == 0) toggle_workspace_mode(out);
         else if (strcmp(arg, "float") == 0) set_workspace_mode(out, WS_MODE_FLOAT);
         else if (strcmp(arg, "tile") == 0) set_workspace_mode(out, WS_MODE_TILE);
-        else { send_ipc_line(cfd, "ERROR invalid layout\n"); return; }
-        send_ipc_line(cfd, "OK\n");
+        else { send_ipc_line(server, cfd, "ERROR invalid layout\n"); return; }
+        send_ipc_line(server, cfd, "OK\n");
     } else if (strncmp(line, "resize ", 7) == 0) {
         int dx = 0, dy = 0;
         if (sscanf(line + 7, "%d %d", &dx, &dy) != 2) {
-            send_ipc_line(cfd, "ERROR invalid resize args\n");
+            send_ipc_line(server, cfd, "ERROR invalid resize args\n");
             return;
         }
         resize_focused_by(server, dx, dy);
-        send_ipc_line(cfd, "OK\n");
+        send_ipc_line(server, cfd, "OK\n");
     } else if (strncmp(line, "osd ", 4) == 0) {
-        if (!line[4]) { send_ipc_line(cfd, "ERROR empty osd payload\n"); return; }
+        if (!line[4]) { send_ipc_line(server, cfd, "ERROR empty osd payload\n"); return; }
         char buf[256];
         snprintf(buf, sizeof(buf), "OSD %s\n", line + 4);
         broadcast_ipc_raw(server, buf);
-        send_ipc_line(cfd, "OK\n");
+        send_ipc_line(server, cfd, "OK\n");
     } else if (strcmp(line, "kb_next") == 0) {
         cycle_kb_layout(server);
-        send_ipc_line(cfd, "OK\n");
+        send_ipc_line(server, cfd, "OK\n");
     } else if (strcmp(line, "outputs") == 0) {
         ipc_send_outputs(server, cfd);
     } else if (strcmp(line, "clients") == 0) {
@@ -5591,13 +5740,13 @@ static void handle_ipc_cmd(struct cruor_server *server, int cfd, const char *lin
         sb_append_str(&sb, ",\"theme\":");
         sb_append_json_str(&sb, server->theme.name);
         sb_append_str(&sb, "}\n");
-        if (sb.data) send_ipc_line(cfd, sb.data);
+        if (sb.data) send_ipc_line(server, cfd, sb.data);
         free(sb.data);
     } else if (strcmp(line, "quit") == 0) {
-        send_ipc_line(cfd, "OK\n");
+        send_ipc_line(server, cfd, "OK\n");
         wl_display_terminate(server->wl_display);
     } else {
-        send_ipc_line(cfd, "ERROR unknown command\n");
+        send_ipc_line(server, cfd, "ERROR unknown command\n");
     }
 }
 
@@ -5612,6 +5761,33 @@ static void drop_ipc_client(struct cruor_server *server, int slot) {
     }
     server->ipc_lens[slot] = 0;
     server->ipc_discard[slot] = false;
+    free(server->ipc_outbuf[slot]);
+    server->ipc_outbuf[slot] = NULL;
+    server->ipc_outlen[slot] = 0;
+    server->ipc_outoff[slot] = 0;
+    server->ipc_outcap[slot] = 0;
+}
+
+static void flush_ipc_slot(struct cruor_server *server, int slot) {
+    if (slot < 0 || slot >= MAX_IPC_CLIENTS || server->ipc_clients[slot] < 0) return;
+    int fd = server->ipc_clients[slot];
+    while (server->ipc_outoff[slot] < server->ipc_outlen[slot]) {
+        size_t rem = server->ipc_outlen[slot] - server->ipc_outoff[slot];
+        ssize_t n = send(fd, server->ipc_outbuf[slot] + server->ipc_outoff[slot], rem, MSG_NOSIGNAL);
+        if (n > 0) {
+            server->ipc_outoff[slot] += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        drop_ipc_client(server, slot);
+        return;
+    }
+    server->ipc_outoff[slot] = 0;
+    server->ipc_outlen[slot] = 0;
+    if (server->ipc_client_srcs[slot]) {
+        wl_event_source_fd_update(server->ipc_client_srcs[slot], WL_EVENT_READABLE);
+    }
 }
 
 static int ipc_client_event(int fd, uint32_t mask, void *data) {
@@ -5622,35 +5798,46 @@ static int ipc_client_event(int fd, uint32_t mask, void *data) {
     }
     if (slot < 0) return 0;
 
+    if (mask & WL_EVENT_WRITABLE) {
+        flush_ipc_slot(server, slot);
+        if (server->ipc_clients[slot] < 0) return 0;
+    }
+
     char tmp[512];
-    ssize_t n;
-    while ((n = read(fd, tmp, sizeof(tmp))) > 0) {
-        for (ssize_t i = 0; i < n; i++) {
-            char ch = tmp[i];
-            if (server->ipc_discard[slot]) {
-                if (ch == '\n') server->ipc_discard[slot] = false;
-                continue;
+    ssize_t n = 0;
+    if (mask & WL_EVENT_READABLE) {
+        while ((n = read(fd, tmp, sizeof(tmp))) > 0) {
+            for (ssize_t i = 0; i < n; i++) {
+                char ch = tmp[i];
+                if (server->ipc_discard[slot]) {
+                    if (ch == '\n') server->ipc_discard[slot] = false;
+                    continue;
+                }
+                if (ch == '\n') {
+                    server->ipc_bufs[slot][server->ipc_lens[slot]] = '\0';
+                    char *start = server->ipc_bufs[slot];
+                    size_t len = server->ipc_lens[slot];
+                    while (len > 0 && (start[len - 1] == '\r' || start[len - 1] == ' ')) start[--len] = '\0';
+                    if (*start) handle_ipc_cmd(server, fd, start);
+                    if (server->ipc_clients[slot] < 0) return 0;
+                    server->ipc_lens[slot] = 0;
+                    continue;
+                }
+                if (server->ipc_lens[slot] + 1 >= IPC_BUF_CAP) {
+                    server->ipc_lens[slot] = 0;
+                    server->ipc_discard[slot] = true;
+                    send_ipc_slot(server, slot, "ERROR command too long\n");
+                    if (server->ipc_clients[slot] < 0) return 0;
+                    continue;
+                }
+                server->ipc_bufs[slot][server->ipc_lens[slot]++] = ch;
             }
-            if (ch == '\n') {
-                server->ipc_bufs[slot][server->ipc_lens[slot]] = '\0';
-                char *start = server->ipc_bufs[slot];
-                size_t len = server->ipc_lens[slot];
-                while (len > 0 && (start[len - 1] == '\r' || start[len - 1] == ' ')) start[--len] = '\0';
-                if (*start) handle_ipc_cmd(server, fd, start);
-                server->ipc_lens[slot] = 0;
-                continue;
-            }
-            if (server->ipc_lens[slot] + 1 >= IPC_BUF_CAP) {
-                server->ipc_lens[slot] = 0;
-                server->ipc_discard[slot] = true;
-                send_ipc_line(fd, "ERROR command too long\n");
-                continue;
-            }
-            server->ipc_bufs[slot][server->ipc_lens[slot]++] = ch;
         }
     }
 
-    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) || (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))) {
+    if ((mask & WL_EVENT_READABLE) && (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK))) {
+        drop_ipc_client(server, slot);
+    } else if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) {
         drop_ipc_client(server, slot);
     }
     return 0;
@@ -5681,11 +5868,26 @@ static int ipc_accept_event(int fd, uint32_t mask, void *data) {
                 server->event_loop, cfd, WL_EVENT_READABLE, ipc_client_event, server);
             char stline[384];
             format_state_line(server, stline, sizeof(stline));
-            send_ipc_line(cfd, stline);
+            send_ipc_slot(server, i, stline);
             struct cruor_output *out;
             wl_list_for_each(out, &server->outputs, link) {
                 format_outstate_line(out, stline, sizeof(stline));
-                if (stline[0]) send_ipc_line(cfd, stline);
+                if (stline[0]) send_ipc_slot(server, i, stline);
+                if (server->ipc_clients[i] < 0) return 0;
+                int min_cnt = 0;
+                struct cruor_view *mv;
+                wl_list_for_each(mv, &server->views, link) {
+                    if (mv->mapped && !mv->override_redirect && mv->minimized &&
+                        mv->output == out && mv->workspace == out->current_ws) {
+                        min_cnt++;
+                    }
+                }
+                char ntok[64];
+                sanitize_token(out->wlr_output->name, ntok, sizeof(ntok));
+                char mbuf[128];
+                snprintf(mbuf, sizeof(mbuf), "MIN %s %d\n", ntok[0] ? ntok : "default", min_cnt);
+                send_ipc_slot(server, i, mbuf);
+                if (server->ipc_clients[i] < 0) return 0;
             }
             return 0;
         }
@@ -5826,11 +6028,6 @@ int main(int argc, char *argv[]) {
     server.cursor_shape_req.notify = handle_cursor_shape_req;
     wl_signal_add(&server.cursor_shape_mgr->events.request_set_shape, &server.cursor_shape_req);
 
-    server.toplevel_icon_mgr = wlr_xdg_toplevel_icon_manager_v1_create(server.wl_display, 1);
-    if (server.toplevel_icon_mgr) {
-        int sizes[4] = {16, 24, 32, 48};
-        wlr_xdg_toplevel_icon_manager_v1_set_sizes(server.toplevel_icon_mgr, sizes, 4);
-    }
     server.foreign_toplevel_mgr = wlr_foreign_toplevel_manager_v1_create(server.wl_display);
 
     server.ext_ws_mgr = wlr_ext_workspace_manager_v1_create(server.wl_display, 1);

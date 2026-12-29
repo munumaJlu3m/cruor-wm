@@ -71,7 +71,7 @@ int main(int argc, char *argv[]) {
     }
 
     size_t cmd_cap = 256;
-    for (int i = 1; i < argc; i++) cmd_cap += strlen(argv[i]) + 1;
+    for (int i = 1; i < argc; i++) cmd_cap += strlen(argv[i]) * 2 + 4;
     char *cmd = malloc(cmd_cap);
     if (!cmd) {
         close(fd);
@@ -80,9 +80,14 @@ int main(int argc, char *argv[]) {
     size_t pos = 0;
     for (int i = 1; i < argc; i++) {
         if (i > 1) cmd[pos++] = ' ';
-        size_t n = strlen(argv[i]);
-        memcpy(cmd + pos, argv[i], n);
-        pos += n;
+        const char *arg = argv[i];
+        bool need_quote = (strchr(arg, ' ') != NULL || strchr(arg, '\t') != NULL) && arg[0] != '"';
+        if (need_quote) cmd[pos++] = '"';
+        for (const char *p = arg; *p; p++) {
+            if (need_quote && (*p == '"' || *p == '\\')) cmd[pos++] = '\\';
+            cmd[pos++] = *p;
+        }
+        if (need_quote) cmd[pos++] = '"';
     }
     cmd[pos++] = '\n';
     bool wok = write_all(fd, cmd, pos);
@@ -183,7 +188,10 @@ int main(int argc, char *argv[]) {
                     return 0;
                 }
             } else if (strncmp(start, "STATE ", 6) != 0 &&
-                       strncmp(start, "OUTSTATE ", 9) != 0 && *start) {
+                       strncmp(start, "OUTSTATE ", 9) != 0 &&
+                       strncmp(start, "MIN ", 4) != 0 &&
+                       strncmp(start, "OSD ", 4) != 0 &&
+                       strcmp(start, "RELOAD") != 0 && *start) {
                 puts(start);
                 free(acc);
                 close(fd);

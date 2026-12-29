@@ -1,15 +1,32 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import curses
+import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 WM_CONF = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "cruor-wm" / "cruorwm.conf"
+DEFAULT_MODULES = ["tray", "bat", "temp", "cpu", "ram", "clock"]
+ALL_MODULES = [
+    ("tray", "System tray"),
+    ("net", "Network (ETH/Wi-Fi)"),
+    ("bt", "Bluetooth"),
+    ("dnd", "Do Not Disturb"),
+    ("vol", "Volume"),
+    ("kb", "Keyboard layout"),
+    ("mpris", "Media (MPRIS)"),
+    ("mode", "Window mode tag"),
+    ("bat", "Battery"),
+    ("temp", "Temperature"),
+    ("cpu", "CPU usage"),
+    ("ram", "RAM usage"),
+    ("clock", "Clock"),
+]
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -27,12 +44,30 @@ def _atomic_write(path: Path, text: str) -> None:
         raise
 
 
-def _set_conf_kv(key: str, value: str, *, reload_wm: bool = True) -> None:
+def _ensure_conf() -> None:
     WM_CONF.parent.mkdir(parents=True, exist_ok=True)
     if not WM_CONF.is_file():
         sys_src = Path("/usr/share/cruor-wm/cruorwm.conf")
         if sys_src.is_file():
             _atomic_write(WM_CONF, sys_src.read_text(encoding="utf-8"))
+
+
+def _get_conf_val(key: str) -> str:
+    if not WM_CONF.is_file():
+        return ""
+    key_low = key.lower()
+    val = ""
+    for ln in WM_CONF.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = ln.strip()
+        if not s.startswith("#") and "=" in s:
+            k, v = s.split("=", 1)
+            if k.strip().lower() == key_low:
+                val = v.strip()
+    return val
+
+
+def _set_conf_kv(key: str, value: str, *, reload_wm: bool = True) -> None:
+    _ensure_conf()
     lines = WM_CONF.read_text(encoding="utf-8", errors="ignore").splitlines() if WM_CONF.is_file() else []
     replaced = False
     key_low = key.lower()
@@ -52,11 +87,7 @@ def _set_conf_kv(key: str, value: str, *, reload_wm: bool = True) -> None:
 
 
 def _set_output_rule(output_name: str, mode_spec: str) -> None:
-    WM_CONF.parent.mkdir(parents=True, exist_ok=True)
-    if not WM_CONF.is_file():
-        sys_src = Path("/usr/share/cruor-wm/cruorwm.conf")
-        if sys_src.is_file():
-            _atomic_write(WM_CONF, sys_src.read_text(encoding="utf-8"))
+    _ensure_conf()
     lines = WM_CONF.read_text(encoding="utf-8", errors="ignore").splitlines() if WM_CONF.is_file() else []
     kept = []
     preserved_tail: list[str] = []
@@ -75,6 +106,38 @@ def _set_output_rule(output_name: str, mode_spec: str) -> None:
         new_line += ", " + ", ".join(preserved_tail)
     kept.append(new_line)
     _atomic_write(WM_CONF, "\n".join(kept) + "\n")
+
+
+def _notify(title: str, msg: str) -> None:
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", title, msg], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif shutil.which("fuzzel"):
+        subprocess.run(
+            ["fuzzel", "--dmenu", "--lines", "2", "--width", "54", "-p", f"{title}> "],
+            input=f"{msg}\nOK\n",
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    else:
+        print(f"{title}: {msg}", file=sys.stderr)
+
+
+def _pick(prompt: str, items: list[str], *, select: str = "", width: int = 44, lines: int = 14) -> str | None:
+    if not items:
+        return None
+    if not shutil.which("fuzzel"):
+        print("cruor-settings: fuzzel is required", file=sys.stderr)
+        return None
+    cmd = ["fuzzel", "--dmenu", "--lines", str(min(lines, max(1, len(items)))), "--width", str(width), "-p", f"{prompt}> "]
+    if select and select in items:
+        cmd.extend(["--select", select])
+    res = subprocess.run(cmd, input="\n".join(items) + "\n", text=True, capture_output=True, check=False)
+    if res.returncode != 0:
+        return None
+    val = res.stdout.strip()
+    return val if val else None
 
 
 def _kb_layout_choices() -> list[str]:
@@ -97,20 +160,6 @@ def _kb_layout_choices() -> list[str]:
                         seen.add(combo)
                     seen.add(code)
     return base
-
-
-def _get_conf_val(key: str) -> str:
-    if not WM_CONF.is_file():
-        return ""
-    key_low = key.lower()
-    val = ""
-    for ln in WM_CONF.read_text(encoding="utf-8", errors="ignore").splitlines():
-        s = ln.strip()
-        if not s.startswith("#") and "=" in s:
-            k, v = s.split("=", 1)
-            if k.strip().lower() == key_low:
-                val = v.strip()
-    return val
 
 
 def _parse_wlr_randr() -> list[tuple[str, list[tuple[str, str, bool]]]]:
@@ -150,18 +199,20 @@ def _parse_wlr_randr() -> list[tuple[str, list[tuple[str, str, bool]]]]:
     return outputs
 
 
-def _pick_display_mode(stdscr: curses.window) -> None:
+def _pick_display_mode() -> None:
     outs = _parse_wlr_randr()
     if not outs:
+        _notify("Display", "No outputs found")
         return
     if len(outs) == 1:
         oname, modes = outs[0]
     else:
-        oname = _menu(stdscr, "Display", [o[0] for o in outs])
+        oname = _pick("Display", [o[0] for o in outs])
         if not oname:
             return
         modes = next(m for n, m in outs if n == oname)
     if not modes:
+        _notify("Display", f"No modes for {oname}")
         return
 
     def sort_key(item: tuple[str, str, bool]) -> tuple[int, float]:
@@ -171,8 +222,9 @@ def _pick_display_mode(stdscr: curses.window) -> None:
 
     ordered = sorted(modes, key=sort_key, reverse=True)
     labels = [f"{spec}{' *' if cur else ''}" for spec, _, cur in ordered]
+    cur_label = next((lbl for lbl, (_, _, cur) in zip(labels, ordered) if cur), "")
     label_to_item = {lbl: item for lbl, item in zip(labels, ordered)}
-    pick = _menu(stdscr, oname, labels)
+    pick = _pick(oname, labels, select=cur_label)
     if not pick:
         return
     spec, mode_arg, _ = label_to_item[pick]
@@ -181,145 +233,126 @@ def _pick_display_mode(stdscr: curses.window) -> None:
         _set_output_rule(oname, spec)
     else:
         err = (r.stderr or r.stdout or "Failed to apply mode").strip().splitlines()
-        _menu(stdscr, "Display Error", [err[0] if err else f"wlr-randr exited {r.returncode}", "OK"])
+        _notify("Display Error", err[0] if err else f"wlr-randr exited {r.returncode}")
 
 
-def _theme_fg_color() -> int:
-    cur_file = WM_CONF.parent / "current"
-    name = cur_file.read_text(encoding="utf-8", errors="ignore").strip() if cur_file.is_file() else "crimson-noir"
-    table = {
-        "crimson-noir": curses.COLOR_RED,
-        "copper-rust": curses.COLOR_RED,
-        "amber-ember": curses.COLOR_YELLOW,
-        "gold-ochre": curses.COLOR_YELLOW,
-        "moss-olive": curses.COLOR_GREEN,
-        "forest-abyss": curses.COLOR_GREEN,
-        "ocean-teal": curses.COLOR_CYAN,
-        "arctic-cyan": curses.COLOR_CYAN,
-        "midnight-slate": curses.COLOR_BLUE,
-        "cobalt-pulse": curses.COLOR_BLUE,
-        "plum-obsidian": curses.COLOR_MAGENTA,
-        "orchid-night": curses.COLOR_MAGENTA,
-        "sakura-dusk": curses.COLOR_MAGENTA,
-        "graphite-mono": curses.COLOR_WHITE,
-    }
-    return table.get(name, curses.COLOR_RED)
+def _menu_bar_modules() -> None:
+    while True:
+        cur_raw = _get_conf_val("bar_modules")
+        cur_set = set(re.split(r"[\s,]+", cur_raw.strip())) if cur_raw.strip() else set(DEFAULT_MODULES)
+        items: list[str] = []
+        mapping: dict[str, str] = {}
+        for key, desc in ALL_MODULES:
+            mark = "[x]" if key in cur_set else "[ ]"
+            label = f"{mark} {key:<6} {desc}"
+            items.append(label)
+            mapping[label] = key
+        reset_lbl = "Reset defaults"
+        items.append(reset_lbl)
+        sel = _pick("Bar Modules", items, width=48, lines=16)
+        if not sel:
+            return
+        if sel == reset_lbl:
+            _set_conf_kv("bar_modules", " ".join(DEFAULT_MODULES))
+            continue
+        key = mapping.get(sel)
+        if not key:
+            continue
+        if key in cur_set:
+            cur_set.discard(key)
+        else:
+            cur_set.add(key)
+        ordered = [k for k, _ in ALL_MODULES if k in cur_set]
+        _set_conf_kv("bar_modules", " ".join(ordered))
 
 
-def _apply_curses_theme() -> None:
+def _menu_restore_minimized() -> bool:
+    if not shutil.which("cruorctl"):
+        return False
+    res = subprocess.run(["cruorctl", "clients"], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return False
     try:
-        curses.start_color()
-        curses.use_default_colors()
-        fg = _theme_fg_color()
-        sel_fg = curses.COLOR_BLACK if fg in (curses.COLOR_YELLOW, curses.COLOR_CYAN, curses.COLOR_GREEN, curses.COLOR_WHITE) else curses.COLOR_WHITE
-        curses.init_pair(1, fg, -1)
-        curses.init_pair(2, sel_fg, fg)
-        curses.init_pair(3, curses.COLOR_WHITE, -1)
-    except curses.error:
-        pass
+        clients = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return False
+    mins = [(i, c) for i, c in enumerate(clients) if c.get("minimized")]
+    if not mins:
+        return False
+    if len(mins) == 1:
+        idx = mins[0][0]
+        subprocess.run(["cruorctl", "unminimize", str(idx)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    items = [f"{i}: [WS {c.get('ws', '?')}] {c.get('title') or 'window'}" for i, c in mins]
+    items.append("Restore all")
+    sel = _pick("Minimized", items, width=56, lines=12)
+    if not sel:
+        return True
+    if sel == "Restore all":
+        subprocess.run(["cruorctl", "unminimize", "all"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        idx_s = sel.split(":", 1)[0].strip()
+        if idx_s.isdigit():
+            subprocess.run(["cruorctl", "unminimize", idx_s], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return True
 
 
-def _menu(stdscr: curses.window, title: str, items: list[str], default_item: str = "") -> str | None:
-    idx = items.index(default_item) if default_item in items else 0
+def _run_menu() -> int:
     while True:
-        stdscr.erase()
-        my, mx = stdscr.getmaxyx()
-        bw = min(max(36, max(len(i) for i in items) + 8, len(title) + 8), max(20, mx - 4))
-        vis = max(1, min(len(items), my - 8))
-        bh = min(vis + 5, max(7, my - 2))
-        top = max(0, (my - bh) // 2)
-        left = max(0, (mx - bw) // 2)
-        start = max(0, min(idx - vis // 2, len(items) - vis))
-        try:
-            stdscr.addstr(top, left, "┌" + "─" * (bw - 2) + "┐", curses.color_pair(1))
-            for r in range(1, bh - 1):
-                stdscr.addstr(top + r, left, "│", curses.color_pair(1))
-                stdscr.addstr(top + r, left + 1, " " * (bw - 2))
-                stdscr.addstr(top + r, left + bw - 1, "│", curses.color_pair(1))
-            stdscr.addstr(top + bh - 1, left, "└" + "─" * (bw - 2) + "┘", curses.color_pair(1))
-            stdscr.addstr(top + 1, left + 2, f" {title} "[: bw - 4], curses.color_pair(1) | curses.A_BOLD)
-            stdscr.addstr(top + 2, left, "├" + "─" * (bw - 2) + "┤", curses.color_pair(1))
-            for row in range(vis):
-                oi = start + row
-                txt = items[oi]
-                attr = curses.color_pair(2) if oi == idx else curses.color_pair(3)
-                stdscr.addstr(top + 3 + row, left + 3, f" {txt} "[: bw - 6].ljust(bw - 6), attr)
-        except curses.error:
-            pass
-        stdscr.refresh()
-        ch = stdscr.getch()
-        if ch in (curses.KEY_UP, ord("k")):
-            idx = (idx - 1) % len(items)
-        elif ch in (curses.KEY_DOWN, ord("j")):
-            idx = (idx + 1) % len(items)
-        elif ch in (10, 13, curses.KEY_ENTER):
-            return items[idx]
-        elif ch in (27, ord("q"), ord("Q")):
-            return None
-
-
-def _run_settings(stdscr: curses.window) -> None:
-    curses.curs_set(0)
-    curses.set_escdelay(25)
-    _apply_curses_theme()
-    while True:
-        choice = _menu(
-            stdscr,
-            "Settings",
-            [
-                "Theme",
-                "Wallpaper",
-                "Display",
-                "Bar Position",
-                "Window Mode",
-                "Keyboard Layout",
-                "Quit",
-            ],
-        )
-        if choice in (None, "Quit"):
-            break
+        has_min = False
+        if shutil.which("cruorctl"):
+            res = subprocess.run(["cruorctl", "clients"], capture_output=True, text=True, check=False)
+            if res.returncode == 0:
+                try:
+                    has_min = any(c.get("minimized") for c in json.loads(res.stdout))
+                except json.JSONDecodeError:
+                    pass
+        entries = [
+            "Theme",
+            "Wallpaper",
+            "Display",
+            "Bar Position",
+            "Bar Modules",
+            "Window Mode",
+            "Keyboard Layout",
+        ]
+        if has_min:
+            entries.append("Restore Window")
+        choice = _pick("Settings", entries, lines=10)
+        if not choice:
+            return 0
         if choice == "Theme":
             if shutil.which("cruor-theme"):
                 res = subprocess.run(["cruor-theme", "list"], capture_output=True, text=True, check=False)
                 themes = [x.strip() for x in res.stdout.splitlines() if x.strip()]
-                cur_th = ""
                 cur_res = subprocess.run(["cruor-theme", "current"], capture_output=True, text=True, check=False)
-                if cur_res.returncode == 0:
-                    cur_th = cur_res.stdout.strip()
-                if themes:
-                    pick = _menu(stdscr, "Theme", themes, default_item=cur_th)
-                    if pick:
-                        subprocess.run(["cruor-theme", pick], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                        _apply_curses_theme()
+                cur_th = cur_res.stdout.strip() if cur_res.returncode == 0 else ""
+                pick = _pick("Theme", themes, select=cur_th, lines=14)
+                if pick:
+                    subprocess.run(["cruor-theme", pick], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif choice == "Wallpaper":
-            act = _menu(stdscr, "Wallpaper", ["Pick", "Clear"])
+            act = _pick("Wallpaper", ["Pick", "Clear"], lines=2)
             if act == "Pick" and shutil.which("cruor-wallpaper"):
-                curses.endwin()
                 r = subprocess.run(["cruor-wallpaper", "--pick"], check=False, capture_output=True, text=True)
-                stdscr.clearok(True)
-                try:
-                    curses.curs_set(0)
-                except curses.error:
-                    pass
-                stdscr.refresh()
-                curses.doupdate()
                 if r.returncode != 0:
-                    err = (r.stderr or "Wallpaper error").strip().splitlines()[0]
-                    _menu(stdscr, "Wallpaper Error", [err, "OK"])
+                    err = (r.stderr or "Wallpaper error").strip().splitlines()
+                    _notify("Wallpaper Error", err[0] if err else "Failed to set wallpaper")
             elif act == "Clear" and shutil.which("cruor-wallpaper"):
                 subprocess.run(["cruor-wallpaper", "--clear"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif choice == "Display":
-            _pick_display_mode(stdscr)
+            _pick_display_mode()
         elif choice == "Bar Position":
-            pos = _menu(stdscr, "Bar Position", ["bottom", "top", "left", "right"], default_item=_get_conf_val("bar_position") or "bottom")
+            pos = _pick("Bar Position", ["bottom", "top", "left", "right"], select=_get_conf_val("bar_position") or "bottom", lines=4)
             if pos:
                 _set_conf_kv("bar_position", pos)
+        elif choice == "Bar Modules":
+            _menu_bar_modules()
         elif choice == "Window Mode":
-            wm_mode = _menu(stdscr, "Window Mode", ["tile", "float"], default_item=_get_conf_val("default_mode") or "tile")
+            wm_mode = _pick("Window Mode", ["tile", "float"], select=_get_conf_val("default_mode") or "tile", lines=2)
             if wm_mode:
                 _set_conf_kv("default_mode", wm_mode)
         elif choice == "Keyboard Layout":
-            lay = _menu(stdscr, "Keyboard Layout", _kb_layout_choices(), default_item=_get_conf_val("kb_layout") or "us")
+            lay = _pick("Keyboard Layout", _kb_layout_choices(), select=_get_conf_val("kb_layout") or "us", lines=14)
             if lay:
                 cur_opts = _get_conf_val("kb_options")
                 kept_opts = [o.strip() for o in cur_opts.split(",") if o.strip() and not o.strip().startswith("grp:")]
@@ -327,11 +360,20 @@ def _run_settings(stdscr: curses.window) -> None:
                     kept_opts.append("grp:alt_shift_toggle")
                 _set_conf_kv("kb_layout", lay, reload_wm=False)
                 _set_conf_kv("kb_options", ",".join(kept_opts))
+        elif choice == "Restore Window":
+            _menu_restore_minimized()
+            return 0
+    return 0
 
 
 def main() -> int:
-    curses.wrapper(_run_settings)
-    return 0
+    if len(sys.argv) > 1 and sys.argv[1] == "--restore-window":
+        _menu_restore_minimized()
+        return 0
+    if len(sys.argv) > 1 and sys.argv[1] == "--bar-modules":
+        _menu_bar_modules()
+        return 0
+    return _run_menu()
 
 
 if __name__ == "__main__":

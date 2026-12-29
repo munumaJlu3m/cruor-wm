@@ -158,7 +158,7 @@ static void set_wall_output(struct cruor_theme *t, const char *raw) {
 
 void cruor_theme_defaults(struct cruor_theme *t) {
     memset(t, 0, sizeof(*t));
-    copy_str(t->name, sizeof(t->name), "crimson-noir");
+    copy_str(t->name, sizeof(t->name), "dark-wine");
     copy_str(t->bg_hex, sizeof(t->bg_hex), "#0b090a");
     copy_str(t->bar_bg_hex, sizeof(t->bar_bg_hex), "#120d10");
     copy_str(t->surface_hex, sizeof(t->surface_hex), "#1c1317");
@@ -175,7 +175,7 @@ void cruor_theme_defaults(struct cruor_theme *t) {
     t->bar_pos = 0;
     t->bar_size = 0;
     t->bar_show_cpu = true;
-    copy_str(t->bar_modules, sizeof(t->bar_modules), "tray net bt dnd vol kb bat temp cpu ram clock");
+    copy_str(t->bar_modules, sizeof(t->bar_modules), "tray bat temp cpu ram clock");
     copy_str(t->bar_sep, sizeof(t->bar_sep), "");
 }
 
@@ -269,7 +269,7 @@ bool cruor_theme_load(struct cruor_theme *t) {
         loaded_theme = parse_theme_file(t, path);
     }
     if (!loaded_theme) loaded_theme = parse_theme_file(t, "/etc/cruor-wm/theme.conf");
-    if (!loaded_theme) loaded_theme = parse_theme_file(t, "/usr/share/cruor-wm/themes/crimson-noir.conf");
+    if (!loaded_theme) loaded_theme = parse_theme_file(t, "/usr/share/cruor-wm/themes/dark-wine.conf");
 
     bool loaded_bar = false;
     if (xdg_cfg && *xdg_cfg) {

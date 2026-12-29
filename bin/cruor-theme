@@ -389,20 +389,20 @@ apply_theme() {
     c1="$accent"; c2="#6fa87a"; c3="#d4a05c"; c4="#6b8eb8"; c5="#a074a8"; c6="#5da8a0"
     b1="#e06c75"; b2="#8ec499"; b3="#e5ba78"; b4="#8ab0dc"; b5="#c196ca"; b6="#7ec7bf"
     case "$name" in
-        crimson-noir) c1="#c74357"; b1="#e06073"; c4="#7d8fb3"; b4="#9db0d4" ;;
-        sakura-dusk) c1="#d16686"; b1="#ea89a6"; c5="#bf78ad"; b5="#dc99cc" ;;
-        copper-rust) c1="#cc6440"; b1="#e68260"; c3="#d4934a"; b3="#ebb26c" ;;
-        amber-ember) c3="#d99445"; b3="#f0b265"; c1="#cc5e45"; b1="#e67e66" ;;
-        gold-ochre) c3="#cca844"; b3="#e6c66a"; c2="#8fa85e"; b2="#aec77a" ;;
-        moss-olive) c2="#88a654"; b2="#a5c470"; c3="#bfa458"; b3="#dcc278" ;;
-        forest-abyss) c2="#5ca874"; b2="#7ec895"; c6="#54a8a2"; b6="#74c8c2" ;;
-        ocean-teal) c6="#49a89e"; b6="#6dc7be"; c2="#54a87e"; b2="#78c89f" ;;
-        arctic-cyan) c6="#52b0c7"; b6="#7acde0"; c4="#6298cc"; b4="#86b8e8" ;;
-        midnight-slate) c4="#5e8ec9"; b4="#82b0e8"; c6="#5ca8c2"; b6="#82c8df" ;;
-        cobalt-pulse) c4="#5580e0"; b4="#7da2f5"; c5="#8c78d4"; b5="#b09ef0" ;;
-        plum-obsidian) c5="#b074c4"; b5="#ce96e0"; c1="#c45e88"; b1="#e082aa" ;;
-        orchid-night) c5="#c466ae"; b5="#df8ac9"; c1="#cc5a8a"; b1="#e680ab" ;;
-        graphite-mono) c1="#b86b72"; b1="#d48a90"; c2="#7fa886"; b2="#9fc4a6"; c3="#bfb07e"; b3="#d9cb9a"; c4="#7d96b3"; b4="#9db4cf"; c5="#a08cad"; b5="#beabd0"; c6="#7aa3a8"; b6="#9ac0c4" ;;
+        dark-wine) c1="#c74357"; b1="#e06073"; c4="#7d8fb3"; b4="#9db0d4" ;;
+        dust-rose) c1="#d16686"; b1="#ea89a6"; c5="#bf78ad"; b5="#dc99cc" ;;
+        iron-rust) c1="#cc6440"; b1="#e68260"; c3="#d4934a"; b3="#ebb26c" ;;
+        burnt-amber) c3="#d99445"; b3="#f0b265"; c1="#cc5e45"; b1="#e67e66" ;;
+        old-brass) c3="#cca844"; b3="#e6c66a"; c2="#8fa85e"; b2="#aec77a" ;;
+        dry-moss) c2="#88a654"; b2="#a5c470"; c3="#bfa458"; b3="#dcc278" ;;
+        dark-pine) c2="#5ca874"; b2="#7ec895"; c6="#54a8a2"; b6="#74c8c2" ;;
+        sea-glass) c6="#49a89e"; b6="#6dc7be"; c2="#54a87e"; b2="#78c89f" ;;
+        cold-mist) c6="#52b0c7"; b6="#7acde0"; c4="#6298cc"; b4="#86b8e8" ;;
+        storm-slate) c4="#5e8ec9"; b4="#82b0e8"; c6="#5ca8c2"; b6="#82c8df" ;;
+        deep-cobalt) c4="#5580e0"; b4="#7da2f5"; c5="#8c78d4"; b5="#b09ef0" ;;
+        dark-plum) c5="#b074c4"; b5="#ce96e0"; c1="#c45e88"; b1="#e082aa" ;;
+        smoke-mauve) c5="#c466ae"; b5="#df8ac9"; c1="#cc5a8a"; b1="#e680ab" ;;
+        ash-mono) c1="#b86b72"; b1="#d48a90"; c2="#7fa886"; b2="#9fc4a6"; c3="#bfb07e"; b3="#d9cb9a"; c4="#7d96b3"; b4="#9db4cf"; c5="#a08cad"; b5="#beabd0"; c6="#7aa3a8"; b6="#9ac0c4" ;;
     esac
 
     if [ ! -f "$FOOT_CFG/foot.ini" ]; then
@@ -502,7 +502,10 @@ EOF
         "key-hl-color=$(hex_to_rgba_no_hash "$accent" ff)" \
         "bs-hl-color=$(hex_to_rgba_no_hash "$accent" ff)" \
         "text-color=$(hex_to_rgba_no_hash "$fg" ff)" \
-        "separator-color=$(hex_to_rgba_no_hash "$surface" ff)"
+        "separator-color=$(hex_to_rgba_no_hash "$surface" ff)" \
+        "layout-bg-color=00000000" \
+        "layout-border-color=00000000" \
+        "layout-text-color=$(hex_to_rgba_no_hash "${fg_dim:-$fg}" ff)"
 
     cat > "$BTOP_CFG/cruor.theme" <<EOF
 theme[main_bg]="${bg}"
@@ -560,12 +563,12 @@ EOF
 
     ff_ansi="31"
     case "$name" in
-        forest-abyss|moss-olive) ff_ansi="32" ;;
-        midnight-slate|cobalt-pulse) ff_ansi="34" ;;
-        ocean-teal|arctic-cyan) ff_ansi="36" ;;
-        amber-ember|copper-rust|gold-ochre) ff_ansi="33" ;;
-        plum-obsidian|orchid-night|sakura-dusk) ff_ansi="35" ;;
-        graphite-mono) ff_ansi="37" ;;
+        dark-pine|dry-moss) ff_ansi="32" ;;
+        storm-slate|deep-cobalt) ff_ansi="34" ;;
+        sea-glass|cold-mist) ff_ansi="36" ;;
+        burnt-amber|iron-rust|old-brass) ff_ansi="33" ;;
+        dark-plum|smoke-mauve|dust-rose) ff_ansi="35" ;;
+        ash-mono) ff_ansi="37" ;;
         *) ff_ansi="31" ;;
     esac
 
@@ -769,9 +772,9 @@ new_theme() {
     [ -n "$slug" ] || { echo "Invalid theme name: $raw" >&2; exit 1; }
     mkdir -p "$USER_THEME_DIR"
     out="$USER_THEME_DIR/${slug}.conf"
-    cur="crimson-noir"
+    cur="dark-wine"
     [ -f "$WM_CFG/current" ] && cur="$(cat "$WM_CFG/current")"
-    base_file="$(find_theme_file "$cur" || find_theme_file crimson-noir || true)"
+    base_file="$(find_theme_file "$cur" || find_theme_file dark-wine || true)"
     if [ -n "$base_file" ]; then
         sed "s/^name[[:space:]]*=.*/name = ${slug}/" "$base_file" > "$out"
     else
@@ -802,11 +805,11 @@ case "$cmd" in
         if [ -f "$WM_CFG/current" ]; then
             cat "$WM_CFG/current"
         else
-            echo "crimson-noir"
+            echo "dark-wine"
         fi
         ;;
     next|--next)
-        cur="crimson-noir"
+        cur="dark-wine"
         [ -f "$WM_CFG/current" ] && cur="$(cat "$WM_CFG/current")"
         themes="$(list_themes)"
         if [ -z "$themes" ]; then

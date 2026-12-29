@@ -1,5 +1,5 @@
 project('cruor-wm', 'c',
-  version: '0.7.0',
+  version: '0.7.1',
   license: 'MIT',
   default_options: [
     'c_std=c99',
@@ -111,20 +111,20 @@ executable('cruorctl',
 )
 
 install_data([
-  'themes/crimson-noir.conf',
-  'themes/sakura-dusk.conf',
-  'themes/copper-rust.conf',
-  'themes/amber-ember.conf',
-  'themes/gold-ochre.conf',
-  'themes/moss-olive.conf',
-  'themes/forest-abyss.conf',
-  'themes/ocean-teal.conf',
-  'themes/arctic-cyan.conf',
-  'themes/midnight-slate.conf',
-  'themes/cobalt-pulse.conf',
-  'themes/plum-obsidian.conf',
-  'themes/orchid-night.conf',
-  'themes/graphite-mono.conf',
+  'themes/dark-wine.conf',
+  'themes/dust-rose.conf',
+  'themes/iron-rust.conf',
+  'themes/burnt-amber.conf',
+  'themes/old-brass.conf',
+  'themes/dry-moss.conf',
+  'themes/dark-pine.conf',
+  'themes/sea-glass.conf',
+  'themes/cold-mist.conf',
+  'themes/storm-slate.conf',
+  'themes/deep-cobalt.conf',
+  'themes/dark-plum.conf',
+  'themes/smoke-mauve.conf',
+  'themes/ash-mono.conf',
 ], install_dir: join_paths(get_option('datadir'), 'cruor-wm', 'themes'))
 
 install_data('fastfetch/logo.txt',
@@ -147,6 +147,13 @@ install_data([
   'data/cruor-wallpaper.desktop',
   'data/cruor-shortcuts.desktop',
 ], install_dir: join_paths(get_option('datadir'), 'applications'))
+
+install_data([
+  'data/icons/cruor-settings.png',
+  'data/icons/cruor-theme.png',
+  'data/icons/cruor-wallpaper.png',
+  'data/icons/cruor-shortcuts.png',
+], install_dir: join_paths(get_option('datadir'), 'icons', 'hicolor', '48x48', 'apps'))
 
 install_data('data/cruorwm.conf',
   install_dir: join_paths(get_option('datadir'), 'cruor-wm'))

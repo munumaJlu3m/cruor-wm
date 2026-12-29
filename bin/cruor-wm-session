@@ -26,7 +26,7 @@ export QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME:-qt6ct}"
 
 CFG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 if [ ! -f "$CFG_HOME/cruor-wm/theme.conf" ]; then
-    cruor-theme crimson-noir >/dev/null 2>&1 || true
+    cruor-theme dark-wine >/dev/null 2>&1 || true
 fi
 if [ ! -f "$CFG_HOME/cruor-wm/cruorwm.conf" ] && [ -f /usr/share/cruor-wm/cruorwm.conf ]; then
     mkdir -p "$CFG_HOME/cruor-wm"
@@ -91,6 +91,7 @@ run_startup() {
             [ -S "$sock" ] || exit 0
             tries=$((tries + 1))
             sleep 1
+            [ -S "$sock" ] || exit 0
         done
     }
     if command -v mako >/dev/null 2>&1; then

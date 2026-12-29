@@ -12,6 +12,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import zlib
 from pathlib import Path
 
@@ -392,6 +393,21 @@ def _extract_palette_theme(src: Path) -> None:
         subprocess.run(["cruor-theme", "wallpaper"], check=False)
 
 
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _save_conf(png_path: str, mode: str, output: str = "", *, clear: bool = False) -> None:
     WALL_CONF.parent.mkdir(parents=True, exist_ok=True)
     lines = WALL_CONF.read_text(encoding="utf-8", errors="ignore").splitlines() if WALL_CONF.is_file() else []
@@ -399,6 +415,8 @@ def _save_conf(png_path: str, mode: str, output: str = "", *, clear: bool = Fals
     for ln in lines:
         s = ln.strip()
         if not output and s.startswith(("wallpaper =", "wallpaper=", "wallpaper_mode =", "wallpaper_mode=")):
+            continue
+        if clear and not output and s.startswith(("wallpaper_output =", "wallpaper_output=")):
             continue
         if output and s.startswith(("wallpaper_output =", "wallpaper_output=")):
             val = s.split("=", 1)[1].strip()
@@ -413,7 +431,7 @@ def _save_conf(png_path: str, mode: str, output: str = "", *, clear: bool = Fals
         else:
             kept.append(f'wallpaper = "{esc}"')
             kept.append(f"wallpaper_mode = {mode}")
-    WALL_CONF.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+    _atomic_write(WALL_CONF, "\n".join(kept) + ("\n" if kept else ""))
 
 
 def _update_swaylock_blur(blur_png: Path) -> None:
@@ -423,7 +441,7 @@ def _update_swaylock_blur(blur_png: Path) -> None:
     lines = [ln for ln in lines if not ln.strip().startswith("image=")]
     lines.append(f"image={blur_png}")
     lines.append("scaling=fill")
-    sc.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _atomic_write(sc, "\n".join(lines) + "\n")
 
 
 def _pick_image(search_dir: Path) -> Path | None:
