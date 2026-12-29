@@ -180,41 +180,242 @@ def _downscale_rgb(pixels: bytes, w: int, h: int, max_w: int, max_h: int) -> tup
     return nw, nh, bytes(out)
 
 
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _decode_png_rgb(data: bytes) -> tuple[int, int, bytes]:
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise RuntimeError("Invalid PNG header")
+    pos = 8
+    n = len(data)
+    w = h = bit_depth = color_type = interlace = 0
+    saw_ihdr = False
+    plte = b""
+    trns = b""
+    idat = bytearray()
+    while pos + 8 <= n:
+        ln = struct.unpack(">I", data[pos : pos + 4])[0]
+        tag = data[pos + 4 : pos + 8]
+        pos += 8
+        if pos + ln + 4 > n:
+            raise RuntimeError("Truncated PNG chunk")
+        chunk = data[pos : pos + ln]
+        pos += ln + 4
+        if tag == b"IHDR":
+            if ln != 13:
+                raise RuntimeError("Invalid IHDR chunk")
+            w, h, bit_depth, color_type, comp, flt, interlace = struct.unpack(">IIBBBBB", chunk)
+            if comp != 0 or flt != 0:
+                raise RuntimeError("Unsupported PNG compression/filter")
+            if w <= 0 or h <= 0 or w > 8192 or h > 8192:
+                raise RuntimeError(f"Unsupported PNG dimensions: {w}x{h}")
+            if interlace != 0:
+                raise RuntimeError("Interlaced PNG requires imagemagick, ffmpeg, or Pillow")
+            if bit_depth not in (8, 16) or color_type not in (0, 2, 3, 4, 6):
+                raise RuntimeError(f"Unsupported PNG format (depth={bit_depth}, type={color_type})")
+            saw_ihdr = True
+        elif tag == b"PLTE":
+            plte = chunk
+        elif tag == b"tRNS":
+            trns = chunk
+        elif tag == b"IDAT":
+            idat.extend(chunk)
+        elif tag == b"IEND":
+            break
+    if not saw_ihdr or not idat:
+        raise RuntimeError("Incomplete PNG image")
+
+    chan_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    channels = chan_map[color_type]
+    bytes_per_sample = bit_depth // 8
+    bpp = channels * bytes_per_sample
+    stride = w * bpp
+    expected = (stride + 1) * h
+    raw = zlib.decompress(bytes(idat))
+    if len(raw) < expected:
+        raise RuntimeError("Truncated PNG pixel stream")
+
+    recon = bytearray(h * stride)
+    for y in range(h):
+        row_in = y * (stride + 1)
+        ftype = raw[row_in]
+        src = row_in + 1
+        dst = y * stride
+        if ftype == 0:
+            recon[dst : dst + stride] = raw[src : src + stride]
+        elif ftype == 1:
+            for x in range(stride):
+                a = recon[dst + x - bpp] if x >= bpp else 0
+                recon[dst + x] = (raw[src + x] + a) & 0xFF
+        elif ftype == 2:
+            if y > 0:
+                prev = dst - stride
+                for x in range(stride):
+                    recon[dst + x] = (raw[src + x] + recon[prev + x]) & 0xFF
+            else:
+                recon[dst : dst + stride] = raw[src : src + stride]
+        elif ftype == 3:
+            prev = dst - stride
+            for x in range(stride):
+                a = recon[dst + x - bpp] if x >= bpp else 0
+                b = recon[prev + x] if y > 0 else 0
+                recon[dst + x] = (raw[src + x] + ((a + b) >> 1)) & 0xFF
+        elif ftype == 4:
+            prev = dst - stride
+            for x in range(stride):
+                a = recon[dst + x - bpp] if x >= bpp else 0
+                b = recon[prev + x] if y > 0 else 0
+                c = recon[prev + x - bpp] if (y > 0 and x >= bpp) else 0
+                recon[dst + x] = (raw[src + x] + _paeth(a, b, c)) & 0xFF
+        else:
+            raise RuntimeError(f"Unsupported PNG row filter: {ftype}")
+
+    out = bytearray(w * h * 3)
+    if color_type == 2 and bit_depth == 8:
+        return w, h, bytes(recon)
+    if color_type == 6 and bit_depth == 8:
+        oi = 0
+        for i in range(0, len(recon), 4):
+            a = recon[i + 3]
+            if a == 255:
+                out[oi] = recon[i]
+                out[oi + 1] = recon[i + 1]
+                out[oi + 2] = recon[i + 2]
+            else:
+                out[oi] = (recon[i] * a) // 255
+                out[oi + 1] = (recon[i + 1] * a) // 255
+                out[oi + 2] = (recon[i + 2] * a) // 255
+            oi += 3
+        return w, h, bytes(out)
+    if color_type == 0 and bit_depth == 8:
+        oi = 0
+        for g in recon:
+            out[oi] = g
+            out[oi + 1] = g
+            out[oi + 2] = g
+            oi += 3
+        return w, h, bytes(out)
+    if color_type == 4 and bit_depth == 8:
+        oi = 0
+        for i in range(0, len(recon), 2):
+            v = (recon[i] * recon[i + 1]) // 255
+            out[oi] = v
+            out[oi + 1] = v
+            out[oi + 2] = v
+            oi += 3
+        return w, h, bytes(out)
+    if color_type == 3:
+        if not plte or len(plte) % 3 != 0:
+            raise RuntimeError("Missing or invalid PNG PLTE chunk")
+        pcount = len(plte) // 3
+        oi = 0
+        for idx in recon:
+            if idx >= pcount:
+                idx = 0
+            a = trns[idx] if idx < len(trns) else 255
+            out[oi] = (plte[idx * 3] * a) // 255
+            out[oi + 1] = (plte[idx * 3 + 1] * a) // 255
+            out[oi + 2] = (plte[idx * 3 + 2] * a) // 255
+            oi += 3
+        return w, h, bytes(out)
+
+    # 16-bit grayscale/gray+alpha/RGB/RGBA: take high byte of each sample
+    step = channels * 2
+    oi = 0
+    for i in range(0, len(recon), step):
+        if color_type == 0:
+            g = recon[i]
+            out[oi] = out[oi + 1] = out[oi + 2] = g
+        elif color_type == 4:
+            v = (recon[i] * recon[i + 2]) // 255
+            out[oi] = out[oi + 1] = out[oi + 2] = v
+        elif color_type == 2:
+            out[oi] = recon[i]
+            out[oi + 1] = recon[i + 2]
+            out[oi + 2] = recon[i + 4]
+        else:
+            a = recon[i + 6]
+            out[oi] = (recon[i] * a) // 255
+            out[oi + 1] = (recon[i + 2] * a) // 255
+            out[oi + 2] = (recon[i + 4] * a) // 255
+        oi += 3
+    return w, h, bytes(out)
+
+
 def _box_blur_rgb(pixels: bytes, w: int, h: int, radius: int = 8) -> bytes:
+    if radius <= 0 or w <= 0 or h <= 0:
+        return pixels
     cur = bytearray(pixels)
     tmp = bytearray(len(cur))
-    for _ in range(2):
+    rad = min(radius, max(1, min(w, h) - 1))
+    win = rad * 2 + 1
+    for _ in range(3):
+        # Horizontal pass (clamped edge sliding window)
         for y in range(h):
             row = y * w * 3
+            rs = cur[row] * (rad + 1)
+            gs = cur[row + 1] * (rad + 1)
+            bs = cur[row + 2] * (rad + 1)
+            for xx in range(1, rad + 1):
+                cx = xx if xx < w else w - 1
+                i = row + cx * 3
+                rs += cur[i]
+                gs += cur[i + 1]
+                bs += cur[i + 2]
             for x in range(w):
-                r = g = b = cnt = 0
-                x0 = max(0, x - radius)
-                x1 = min(w - 1, x + radius)
-                for xx in range(x0, x1 + 1):
-                    i = row + xx * 3
-                    r += cur[i]
-                    g += cur[i + 1]
-                    b += cur[i + 2]
-                    cnt += 1
                 di = row + x * 3
-                tmp[di] = r // cnt
-                tmp[di + 1] = g // cnt
-                tmp[di + 2] = b // cnt
-        for y in range(h):
-            y0 = max(0, y - radius)
-            y1 = min(h - 1, y + radius)
-            for x in range(w):
-                r = g = b = cnt = 0
-                for yy in range(y0, y1 + 1):
-                    i = (yy * w + x) * 3
-                    r += tmp[i]
-                    g += tmp[i + 1]
-                    b += tmp[i + 2]
-                    cnt += 1
-                di = (y * w + x) * 3
-                cur[di] = r // cnt
-                cur[di + 1] = g // cnt
-                cur[di + 2] = b // cnt
+                tmp[di] = rs // win
+                tmp[di + 1] = gs // win
+                tmp[di + 2] = bs // win
+                x_add = x + rad + 1
+                if x_add >= w:
+                    x_add = w - 1
+                x_rem = x - rad
+                if x_rem < 0:
+                    x_rem = 0
+                ia = row + x_add * 3
+                ir = row + x_rem * 3
+                rs += cur[ia] - cur[ir]
+                gs += cur[ia + 1] - cur[ir + 1]
+                bs += cur[ia + 2] - cur[ir + 2]
+        # Vertical pass
+        stride = w * 3
+        for x in range(w):
+            col = x * 3
+            rs = tmp[col] * (rad + 1)
+            gs = tmp[col + 1] * (rad + 1)
+            bs = tmp[col + 2] * (rad + 1)
+            for yy in range(1, rad + 1):
+                cy = yy if yy < h else h - 1
+                i = cy * stride + col
+                rs += tmp[i]
+                gs += tmp[i + 1]
+                bs += tmp[i + 2]
+            for y in range(h):
+                di = y * stride + col
+                cur[di] = rs // win
+                cur[di + 1] = gs // win
+                cur[di + 2] = bs // win
+                y_add = y + rad + 1
+                if y_add >= h:
+                    y_add = h - 1
+                y_rem = y - rad
+                if y_rem < 0:
+                    y_rem = 0
+                ia = y_add * stride + col
+                ir = y_rem * stride + col
+                rs += tmp[ia] - tmp[ir]
+                gs += tmp[ia + 1] - tmp[ir + 1]
+                bs += tmp[ia + 2] - tmp[ir + 2]
     return bytes(cur)
 
 
@@ -276,6 +477,9 @@ def _decode_to_rgb(src: Path, max_w: int, max_h: int) -> tuple[int, int, bytes] 
         if res.returncode == 0 and res.stdout:
             w, h, px = _parse_ppm(res.stdout)
             return _downscale_rgb(px, w, h, max_w, max_h)
+    if ext == ".png":
+        w, h, px = _decode_png_rgb(src.read_bytes())
+        return _downscale_rgb(px, w, h, max_w, max_h)
     return None
 
 
@@ -434,11 +638,21 @@ def _save_conf(png_path: str, mode: str, output: str = "", *, clear: bool = Fals
     _atomic_write(WALL_CONF, "\n".join(kept) + ("\n" if kept else ""))
 
 
+def _clear_swaylock_blur() -> None:
+    sc = CFG_HOME / "swaylock" / "config"
+    if not sc.is_file():
+        return
+    lines = sc.read_text(encoding="utf-8", errors="ignore").splitlines()
+    kept = [ln for ln in lines if not ln.strip().startswith(("image=", "scaling="))]
+    if kept != lines:
+        _atomic_write(sc, "\n".join(kept) + ("\n" if kept else ""))
+
+
 def _update_swaylock_blur(blur_png: Path) -> None:
     sc = CFG_HOME / "swaylock" / "config"
     sc.parent.mkdir(parents=True, exist_ok=True)
     lines = sc.read_text(encoding="utf-8", errors="ignore").splitlines() if sc.is_file() else []
-    lines = [ln for ln in lines if not ln.strip().startswith("image=")]
+    lines = [ln for ln in lines if not ln.strip().startswith(("image=", "scaling="))]
     lines.append(f"image={blur_png}")
     lines.append("scaling=fill")
     _atomic_write(sc, "\n".join(lines) + "\n")
@@ -475,6 +689,8 @@ def main() -> int:
 
     if args.clear:
         _save_conf("", args.mode, args.output, clear=True)
+        if not args.output:
+            _clear_swaylock_blur()
         if shutil.which("cruorctl"):
             cmd = ["cruorctl", "wallpaper", "clear"] + ([args.output] if args.output else [])
             subprocess.run(cmd, check=False)
@@ -510,9 +726,10 @@ def main() -> int:
         if args.theme:
             _extract_palette_theme(src)
         elif shutil.which("cruorctl"):
-            esc = _escape_quoted(str(cached_png))
-            ipc_arg = f'"{esc}" {args.mode}' + (f" {args.output}" if args.output else "")
-            subprocess.run(["cruorctl", "wallpaper", ipc_arg], check=False)
+            cmd = ["cruorctl", "wallpaper", str(cached_png), args.mode]
+            if args.output:
+                cmd.append(args.output)
+            subprocess.run(cmd, check=False)
 
         if args.blur:
             blur_png = _convert_to_cached_png(src, mw, mh, blur=True)

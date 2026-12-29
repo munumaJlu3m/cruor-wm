@@ -4,7 +4,7 @@ Minimalist Wayland compositor (`cruorwm`), configurable layer-shell bar (`cruorb
 
 ## Version
 
-`v0.7.1`
+`v0.7.2`
 
 ## Highlights
 
@@ -20,7 +20,7 @@ Minimalist Wayland compositor (`cruorwm`), configurable layer-shell bar (`cruorb
 - **Status Bar (`cruorbar`)**
   - Multi-monitor bar instances (one layer-shell surface per `wl_output`, survives single-output disconnect).
   - Fully async non-blocking subprocess execution (`pipe2` + `execvp` + `poll`, zero `popen()` blocking) and proper `wl_display_prepare_read()` event loop.
-  - Clean minimal default `bar_modules = tray bat temp cpu ram clock` (optional modules `net`, `bt`, `dnd`, `vol`, `kb`, `mpris`, and `mode` remain available via `cruorwm.conf` or `cruor-settings`).
+  - Clean minimal default `bar_modules = tray bat temp cpu ram clock` (optional modules `net`, `bt`, `dnd`, `vol`, `kb`, and `mpris` remain available via `cruorwm.conf` or `cruor-settings`).
   - Configurable placement (`bottom`, `top`, `left`, `right`) with clean vertical rail layout, clickable minimized counter (`+N`) when windows are minimized, horizontal overlap clamping, and touchpad scroll accumulator.
   - Dynamic multi-battery (`BAT*`) aggregation and `hwmon` (`k10temp`/`coretemp`/`zenpower`) temperature probing with thermal-zone fallback.
   - Interactive anchored popups with transparent click-outside backdrop and `Escape` dismissal: monthly calendar on **clock**, scrollable PipeWire sink/source switcher on **vol** (right-click toggles mute, scroll adjusts volume).

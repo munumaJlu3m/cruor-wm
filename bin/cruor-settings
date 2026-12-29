@@ -20,7 +20,6 @@ ALL_MODULES = [
     ("vol", "Volume"),
     ("kb", "Keyboard layout"),
     ("mpris", "Media (MPRIS)"),
-    ("mode", "Window mode tag"),
     ("bat", "Battery"),
     ("temp", "Temperature"),
     ("cpu", "CPU usage"),
@@ -239,7 +238,15 @@ def _pick_display_mode() -> None:
 def _menu_bar_modules() -> None:
     while True:
         cur_raw = _get_conf_val("bar_modules")
-        cur_set = set(re.split(r"[\s,]+", cur_raw.strip())) if cur_raw.strip() else set(DEFAULT_MODULES)
+        cur_list = [tok for tok in re.split(r"[\s,]+", cur_raw.strip()) if tok] if cur_raw.strip() else list(DEFAULT_MODULES)
+        dedup: list[str] = []
+        seen: set[str] = set()
+        for tok in cur_list:
+            if tok != "mode" and tok not in seen:
+                dedup.append(tok)
+                seen.add(tok)
+        cur_list = dedup
+        cur_set = set(cur_list)
         items: list[str] = []
         mapping: dict[str, str] = {}
         for key, desc in ALL_MODULES:
@@ -259,11 +266,10 @@ def _menu_bar_modules() -> None:
         if not key:
             continue
         if key in cur_set:
-            cur_set.discard(key)
+            cur_list = [k for k in cur_list if k != key]
         else:
-            cur_set.add(key)
-        ordered = [k for k, _ in ALL_MODULES if k in cur_set]
-        _set_conf_kv("bar_modules", " ".join(ordered))
+            cur_list.append(key)
+        _set_conf_kv("bar_modules", " ".join(cur_list))
 
 
 def _menu_restore_minimized() -> bool:

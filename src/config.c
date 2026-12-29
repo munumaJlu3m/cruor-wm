@@ -3,6 +3,7 @@
 #include "config.h"
 
 #include <ctype.h>
+#include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +62,14 @@ static void remove_bind(struct cruor_config *cfg, bool uses_main, uint32_t mods,
 
 static double parse_float_c(const char *s) {
     char *endp = NULL;
+    locale_t cloc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    if (cloc) {
+        locale_t prev = uselocale(cloc);
+        double v = strtod(s, &endp);
+        uselocale(prev);
+        freelocale(cloc);
+        return v;
+    }
     return strtod(s, &endp);
 }
 

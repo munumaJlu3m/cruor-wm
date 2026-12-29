@@ -2012,8 +2012,7 @@ static void broadcast_ipc(struct cruor_server *server) {
         int min_cnt = 0;
         struct cruor_view *mv;
         wl_list_for_each(mv, &server->views, link) {
-            if (mv->mapped && !mv->override_redirect && mv->minimized &&
-                mv->output == out && mv->workspace == out->current_ws) {
+            if (mv->mapped && !mv->override_redirect && mv->minimized && mv->output == out) {
                 min_cnt++;
             }
         }
@@ -5624,42 +5623,63 @@ static void handle_ipc_cmd(struct cruor_server *server, int cfd, const char *lin
         while (*arg == ' ') arg++;
         bool restored = false;
         if (strcmp(arg, "all") == 0) {
-            struct cruor_view *v;
+            struct cruor_view *v, *to_focus = NULL;
             wl_list_for_each(v, &server->views, link) {
                 if (v->mapped && !v->override_redirect && v->minimized) {
                     v->minimized = false;
                     sync_view_layer(v);
                     restored = true;
+                    if (out && v->output == out && v->workspace == out->current_ws) {
+                        to_focus = v;
+                    } else if (!to_focus) {
+                        to_focus = v;
+                    }
                 }
             }
             struct cruor_output *co;
             wl_list_for_each(co, &server->outputs, link) arrange_output_views(co);
+            if (to_focus) {
+                if (to_focus->output && to_focus->output->current_ws != to_focus->workspace) {
+                    switch_workspace_on_output(to_focus->output, to_focus->workspace);
+                }
+                focus_view(to_focus);
+            }
             broadcast_ipc(server);
         } else if (*arg) {
             char *endp = NULL;
+            errno = 0;
             long want = strtol(arg, &endp, 10);
-            if (endp == arg || want < 0) {
+            if (endp == arg || *endp != '\0' || errno == ERANGE || want < 0) {
                 send_ipc_line(server, cfd, "ERROR invalid unminimize index\n");
                 return;
             }
             long idx = 0;
-            struct cruor_view *v;
+            struct cruor_view *v, *target = NULL;
             wl_list_for_each(v, &server->views, link) {
                 if (!v->mapped || v->override_redirect) continue;
                 if (idx == want) {
-                    if (v->output && v->output->current_ws != v->workspace) {
-                        switch_workspace_on_output(v->output, v->workspace);
-                    }
-                    v->minimized = false;
-                    sync_view_layer(v);
-                    if (v->output) arrange_output_views(v->output);
-                    focus_view(v);
-                    broadcast_ipc(server);
-                    restored = true;
+                    target = v;
                     break;
                 }
                 idx++;
             }
+            if (!target) {
+                send_ipc_line(server, cfd, "ERROR invalid unminimize index\n");
+                return;
+            }
+            if (!target->minimized) {
+                send_ipc_line(server, cfd, "ERROR window is not minimized\n");
+                return;
+            }
+            if (target->output && target->output->current_ws != target->workspace) {
+                switch_workspace_on_output(target->output, target->workspace);
+            }
+            target->minimized = false;
+            sync_view_layer(target);
+            if (target->output) arrange_output_views(target->output);
+            focus_view(target);
+            broadcast_ipc(server);
+            restored = true;
         } else {
             struct cruor_view *target = NULL;
             struct cruor_view *v;

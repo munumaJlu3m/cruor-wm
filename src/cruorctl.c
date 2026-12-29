@@ -81,7 +81,13 @@ int main(int argc, char *argv[]) {
     for (int i = 1; i < argc; i++) {
         if (i > 1) cmd[pos++] = ' ';
         const char *arg = argv[i];
-        bool need_quote = (strchr(arg, ' ') != NULL || strchr(arg, '\t') != NULL) && arg[0] != '"';
+        if (strpbrk(arg, "\r\n") != NULL) {
+            fprintf(stderr, "cruorctl: newline not allowed in arguments\n");
+            free(cmd);
+            close(fd);
+            return 1;
+        }
+        bool need_quote = (arg[0] == '\0' || strpbrk(arg, " \t\"\\") != NULL);
         if (need_quote) cmd[pos++] = '"';
         for (const char *p = arg; *p; p++) {
             if (need_quote && (*p == '"' || *p == '\\')) cmd[pos++] = '\\';

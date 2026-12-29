@@ -1481,19 +1481,6 @@ static bool format_module_text(struct bar_output *bo, const char *m, const char 
         snprintf(text, 64, "%s", st->vol_str);
         if (strcmp(st->vol_str, "MUTED") == 0) *color = st->theme.accent_hex;
         *act = ACT_VOL;
-    } else if (strcmp(m, "mode") == 0) {
-        const char *ltag = bo->has_outstate ? bo->layout_tag : st->layout_tag;
-        const char *mtag = bo->has_outstate ? bo->mode_tag : st->mode_tag;
-        if (strcmp(ltag, "float") == 0) {
-            snprintf(text, 64, "FLOAT");
-            *color = st->theme.accent_hex;
-        } else if (strcmp(mtag, "FLOAT") == 0) {
-            snprintf(text, 64, "FLOAT");
-        } else if (strcmp(mtag, "FULL") == 0) {
-            snprintf(text, 64, "FULL");
-        } else {
-            snprintf(text, 64, "TILE");
-        }
     } else {
         return false;
     }
@@ -1669,18 +1656,38 @@ static void render_horizontal(struct bar_output *bo, cairo_t *cr, PangoLayout *l
     int64_t now_ms = now_mono_ms();
     if (st->osd_until_ms > now_ms && st->osd_label[0]) {
         double max_gap = rx - x - 16.0;
+        int pct = st->osd_pct < 0 ? 0 : (st->osd_pct > 100 ? 100 : st->osd_pct);
         if (max_gap >= 84.0) {
             double ow = (max_gap >= 200.0) ? 200.0 : max_gap;
             double ox = x + 8.0 + (max_gap - ow) * 0.5;
             set_hex_src(cr, st->theme.surface_hex, 1.0);
             cairo_rectangle(cr, ox, 4, ow, bo->height - 8);
             cairo_fill(cr);
-            int pct = st->osd_pct < 0 ? 0 : (st->osd_pct > 100 ? 100 : st->osd_pct);
             set_hex_src(cr, st->theme.accent_hex, 1.0);
             cairo_rectangle(cr, ox, bo->height - 4, ow * ((double)pct / 100.0), 2);
             cairo_fill(cr);
             char obuf[64];
             if (ow >= 120.0) snprintf(obuf, sizeof(obuf), "%s %d%%", st->osd_label, pct);
+            else snprintf(obuf, sizeof(obuf), "%d%%", pct);
+            draw_text_centered(cr, layout, obuf, ox, 0, ow, bo->height, st->theme.fg_hex);
+            return;
+        }
+        double ow = bo->width - x - 12.0;
+        if (ow > 168.0) ow = 168.0;
+        if (ow >= 54.0) {
+            double ox = bo->width - 10.0 - ow;
+            set_hex_src(cr, st->theme.surface_hex, 1.0);
+            cairo_rectangle(cr, ox, 3, ow, bo->height - 6);
+            cairo_fill(cr);
+            set_hex_src(cr, st->theme.border_inactive_hex, 1.0);
+            cairo_set_line_width(cr, 1.0);
+            cairo_rectangle(cr, ox + 0.5, 3.5, ow - 1.0, bo->height - 7.0);
+            cairo_stroke(cr);
+            set_hex_src(cr, st->theme.accent_hex, 1.0);
+            cairo_rectangle(cr, ox + 1.0, bo->height - 5, (ow - 2.0) * ((double)pct / 100.0), 2);
+            cairo_fill(cr);
+            char obuf[64];
+            if (ow >= 116.0) snprintf(obuf, sizeof(obuf), "%s %d%%", st->osd_label, pct);
             else snprintf(obuf, sizeof(obuf), "%d%%", pct);
             draw_text_centered(cr, layout, obuf, ox, 0, ow, bo->height, st->theme.fg_hex);
             return;
@@ -2169,9 +2176,6 @@ static void render_popup(struct bar_state *st) {
         } else if (st->n_audio_items == 0) {
             draw_text_centered(cr, layout, ru ? "Нет устройств PipeWire" : "No PipeWire devices", 0, 0, st->pop_w, st->pop_h, st->theme.fg_dim_hex);
         } else {
-            if (st->audio_items[0].is_source) {
-                /* no-op, header handled inside loop */
-            }
             double y = 10;
             bool wrote_sink = false, wrote_src = false;
             int start = st->audio_scroll;
@@ -2290,7 +2294,7 @@ static void pop_bg_configure(void *data, struct zwlr_layer_surface_v1 *ls,
     struct bar_state *st = data;
     zwlr_layer_surface_v1_ack_configure(ls, serial);
     if (w == 0 || h == 0 || !st->pop_bg_surface) return;
-    if ((uint64_t)w * (uint64_t)h > 4096ULL * 2160ULL) return;
+    if ((uint64_t)w * (uint64_t)h > 8192ULL * 4320ULL) return;
     st->pop_bg_w = (int)w;
     st->pop_bg_h = (int)h;
     st->pop_bg_configured = true;
@@ -2369,7 +2373,7 @@ static void toggle_popup(struct bar_state *st, struct bar_output *bo, enum popup
     }
     st->pop_w = pw;
     st->pop_h = ph;
-    if (bo && (uint64_t)(bo->out_w > 0 ? bo->out_w : 1920) * (uint64_t)(bo->out_h > 0 ? bo->out_h : 1080) <= 4096ULL * 2160ULL) {
+    if (bo && (uint64_t)(bo->out_w > 0 ? bo->out_w : 1920) * (uint64_t)(bo->out_h > 0 ? bo->out_h : 1080) <= 8192ULL * 4320ULL) {
         st->pop_bg_surface = wl_compositor_create_surface(st->compositor);
         st->pop_bg_layer = zwlr_layer_shell_v1_get_layer_surface(
             st->layer_shell, st->pop_bg_surface, bo->wl_output,
@@ -2381,7 +2385,7 @@ static void toggle_popup(struct bar_state *st, struct bar_output *bo, enum popup
         zwlr_layer_surface_v1_set_size(st->pop_bg_layer, 0, 0);
         zwlr_layer_surface_v1_set_exclusive_zone(st->pop_bg_layer, -1);
         zwlr_layer_surface_v1_set_keyboard_interactivity(
-            st->pop_bg_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+            st->pop_bg_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
         wl_surface_commit(st->pop_bg_surface);
     }
     st->pop_surface = wl_compositor_create_surface(st->compositor);
@@ -2420,7 +2424,7 @@ static void toggle_popup(struct bar_state *st, struct bar_output *bo, enum popup
     zwlr_layer_surface_v1_set_margin(st->pop_layer, mtop, mright, mbot, mleft);
     zwlr_layer_surface_v1_set_exclusive_zone(st->pop_layer, -1);
     zwlr_layer_surface_v1_set_keyboard_interactivity(
-        st->pop_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
+        st->pop_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
     wl_surface_commit(st->pop_surface);
 }
 
@@ -2525,7 +2529,10 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial,
         return;
     }
     struct bar_output *bo = st->pointer_output;
-    if (!bo) return;
+    if (!bo) {
+        if (st->pop_kind != POPUP_NONE) close_popup(st);
+        return;
+    }
     int ix = (int)bo->px;
     int iy = (int)bo->py;
     for (int i = 0; i < bo->n_boxes; i++) {
@@ -2603,7 +2610,10 @@ static void apply_scroll_step(struct bar_state *st, int dir) {
         return;
     }
     struct bar_output *bo = st->pointer_output;
-    if (!bo) return;
+    if (!bo) {
+        if (st->pop_kind != POPUP_NONE) close_popup(st);
+        return;
+    }
     int ix = (int)bo->px;
     int iy = (int)bo->py;
     for (int i = 0; i < bo->n_boxes; i++) {
@@ -2702,17 +2712,14 @@ static void kb_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd, 
 static void kb_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *surf, struct wl_array *keys) {
     (void)k; (void)s; (void)keys;
     struct bar_state *st = d;
-    if ((st->pop_surface && surf == st->pop_surface) ||
-        (st->pop_bg_surface && surf == st->pop_bg_surface)) {
+    if (st->pop_surface && surf == st->pop_surface) {
         st->pop_has_kb = true;
     }
 }
 static void kb_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *surf) {
     (void)k; (void)s;
     struct bar_state *st = d;
-    if (st->pop_has_kb &&
-        ((st->pop_surface && surf == st->pop_surface) ||
-         (st->pop_bg_surface && surf == st->pop_bg_surface))) {
+    if (st->pop_has_kb && st->pop_surface && surf == st->pop_surface) {
         close_popup(st);
     }
 }
@@ -3196,7 +3203,10 @@ int main(void) {
                 update_cpu_pct(&st);
                 update_battery(&st);
                 update_temp(&st);
-                if (bar_has_module(&st.theme, "vol")) trigger_vol_status(&st);
+                if (bar_has_module(&st.theme, "vol")) {
+                    trigger_vol_status(&st);
+                    if ((st.tick % 6) == 0) trigger_audio_list(&st);
+                }
                 if ((st.tick % 2) == 0 && (bar_has_module(&st.theme, "dnd") || bar_has_module(&st.theme, "mpris"))) {
                     trigger_dnd_mpris(&st);
                 }
