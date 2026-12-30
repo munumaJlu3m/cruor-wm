@@ -213,6 +213,7 @@ void cruor_theme_defaults(struct cruor_theme *t) {
     t->bar_pos = 0;
     t->bar_size = 0;
     t->bar_show_cpu = true;
+    t->bar_show_empty_workspaces = false;
     copy_str(t->bar_modules, sizeof(t->bar_modules), "tray bat temp cpu ram clock");
     copy_str(t->bar_sep, sizeof(t->bar_sep), "");
     copy_str(t->font, sizeof(t->font), "DejaVu Sans Mono");
@@ -285,6 +286,10 @@ static bool parse_theme_file(struct cruor_theme *t, const char *path) {
         else if (strcasecmp(k, "bar_show_cpu") == 0) {
             t->bar_show_cpu = (strcasecmp(v, "true") == 0 || strcasecmp(v, "yes") == 0 ||
                                strcasecmp(v, "on") == 0 || strcmp(v, "1") == 0);
+        }
+        else if (strcasecmp(k, "bar_show_empty_workspaces") == 0) {
+            t->bar_show_empty_workspaces = (strcasecmp(v, "true") == 0 || strcasecmp(v, "yes") == 0 ||
+                                            strcasecmp(v, "on") == 0 || strcmp(v, "1") == 0);
         }
     }
     free(line);

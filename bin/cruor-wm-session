@@ -51,7 +51,7 @@ if [ -z "${WLR_NO_HARDWARE_CURSORS:-}" ] && [ -d /sys/class/drm ]; then
         [ -L "$drv" ] || continue
         dname="$(basename "$(readlink "$drv")")"
         case "$dname" in
-            virtio-pci|virtio_gpu|bochs-drm|qxl|cirrus) has_sw_gpu=1 ;;
+            virtio-pci|virtio_gpu|bochs-drm|qxl|cirrus|vmwgfx|vboxvideo) has_sw_gpu=1 ;;
             *) has_hw_gpu=1 ;;
         esac
     done

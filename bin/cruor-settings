@@ -258,10 +258,16 @@ def _menu_bar_modules() -> None:
             items.append(label)
             mapping[label] = key
         reset_lbl = "Reset defaults"
+        cur_empty = (_get_conf_val("bar_show_empty_workspaces") or "false").lower() in ("true", "yes", "on", "1")
+        empty_lbl = f"[{'x' if cur_empty else ' '}] empty  Show empty workspaces"
+        items.append(empty_lbl)
         items.append(reset_lbl)
-        sel = _pick("Bar Modules", items, width=48, lines=16)
+        sel = _pick("Bar Modules", items, width=48, lines=17)
         if not sel:
             return
+        if sel == empty_lbl:
+            _set_conf_kv("bar_show_empty_workspaces", "false" if cur_empty else "true")
+            continue
         if sel == reset_lbl:
             _set_conf_kv("bar_modules", " ".join(DEFAULT_MODULES))
             continue
@@ -340,16 +346,48 @@ def _run_menu() -> int:
                 if pick:
                     subprocess.run(["cruor-theme", pick], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif choice == "Wallpaper":
-            act = _pick("Wallpaper", ["Pick", "Clear"], lines=2)
-            if act == "Pick" and shutil.which("cruor-wallpaper"):
+            act = _pick(
+                "Wallpaper",
+                ["Pick", "Pick + Theme", "Pick + Blur", "Pick + Theme + Blur", "Mode", "Clear"],
+                lines=6,
+            )
+            if act in ("Pick", "Pick + Theme", "Pick + Blur", "Pick + Theme + Blur") and shutil.which("cruor-wallpaper"):
                 pic_dir = Path.home() / "Pictures"
                 pic_dir.mkdir(parents=True, exist_ok=True)
-                r = subprocess.run(["cruor-wallpaper", "--pick"], check=False, capture_output=True, text=True)
+                cmd = ["cruor-wallpaper", "--pick"]
+                if "Theme" in act:
+                    cmd.append("--theme")
+                if "Blur" in act:
+                    cmd.append("--blur")
+                r = subprocess.run(cmd, check=False, capture_output=True, text=True)
                 if r.returncode != 0:
                     err = (r.stderr or "Wallpaper error").strip().splitlines()
                     _notify("Wallpaper Error", err[0] if err else "Failed to set wallpaper")
                 elif r.stderr.strip():
                     _notify("Wallpaper", r.stderr.strip().splitlines()[0])
+            elif act == "Mode" and shutil.which("cruor-wallpaper"):
+                wconf = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "cruor-wm" / "wallpaper.conf"
+                cur_wall = ""
+                cur_mode = "fill"
+                if wconf.is_file():
+                    for ln in wconf.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        s = ln.strip()
+                        if "=" in s and not s.startswith("#"):
+                            k, v = s.split("=", 1)
+                            kl = k.strip().lower()
+                            if kl == "wallpaper":
+                                cur_wall = v.strip().strip('"').strip("'")
+                            elif kl == "wallpaper_mode":
+                                cur_mode = v.strip().strip('"').strip("'")
+                if not cur_wall:
+                    _notify("Wallpaper", "No wallpaper set")
+                else:
+                    mode = _pick("Wallpaper Mode", ["fill", "fit", "stretch", "center", "tile"], select=cur_mode, lines=5)
+                    if mode:
+                        r = subprocess.run(["cruor-wallpaper", "--mode", mode, cur_wall], check=False, capture_output=True, text=True)
+                        if r.returncode != 0:
+                            err = (r.stderr or "Wallpaper error").strip().splitlines()
+                            _notify("Wallpaper Error", err[0] if err else "Failed to update wallpaper mode")
             elif act == "Clear" and shutil.which("cruor-wallpaper"):
                 subprocess.run(["cruor-wallpaper", "--clear"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif choice == "Display":

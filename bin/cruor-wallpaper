@@ -638,7 +638,7 @@ def _convert_to_cached_png(src: Path, max_w: int, max_h: int, *, blur: bool = Fa
     )
 
 
-def _extract_palette_theme(src: Path) -> None:
+def _extract_palette_theme(src: Path, *, light: bool | None = None) -> None:
     rgb_info = _decode_to_rgb(src, 96, 54)
     if rgb_info is None:
         raise RuntimeError("Could not decode image pixels to generate theme palette")
@@ -701,30 +701,45 @@ def _extract_palette_theme(src: Path) -> None:
                 f -= 0.04
         return c
 
-    bg = _clamp_lum(scale(dark, 0.35), 0.008, 0.025)
-    bar_bg = _clamp_lum(mix(bg, accent, 0.10), 0.014, 0.036)
-    surface = _clamp_lum(mix(bg, accent, 0.18), 0.022, 0.055)
-    fg = mix((232, 230, 234), accent, 0.10)
-    if _wcag_cr(bar_bg, fg) < 10.0:
-        fg = _lift_contrast(bar_bg, (242, 240, 244), 10.0, 0.25)
+    if light is None:
+        mean_lum = sum(_srgb_lum(c) for c in samples) / max(1, len(samples))
+        light = mean_lum >= 0.58
+    if light:
+        bg = _clamp_lum(mix((238, 236, 232), accent, 0.08), 0.78, 0.90)
+        bar_bg = _clamp_lum(mix((226, 224, 220), accent, 0.12), 0.68, 0.80)
+        surface = _clamp_lum(mix((214, 212, 208), accent, 0.16), 0.58, 0.72)
+        fg = _lift_contrast(bar_bg, (20, 20, 24), 7.5, 0.75)
+        border_ac = _lift_contrast(bg, scale(accent, 0.65), 3.4, 0.35)
+        if _wcag_cr(bg, border_ac) < 3.4:
+            border_ac = _lift_contrast(bg, fg, 3.4, 0.35)
+        border_in = _lift_contrast(bg, accent, 1.45, 0.25)
+        if _wcag_cr(bg, border_in) < 1.45 or _wcag_cr(border_in, border_ac) < 1.6:
+            border_in = _lift_contrast(bg, fg, 1.45, 0.18)
+        fg_dim = _lift_contrast(bar_bg, fg, 4.5, 0.52)
+    else:
+        bg = _clamp_lum(scale(dark, 0.35), 0.008, 0.025)
+        bar_bg = _clamp_lum(mix(bg, accent, 0.10), 0.014, 0.036)
+        surface = _clamp_lum(mix(bg, accent, 0.18), 0.022, 0.055)
+        fg = mix((232, 230, 234), accent, 0.10)
+        if _wcag_cr(bar_bg, fg) < 10.0:
+            fg = _lift_contrast(bar_bg, (242, 240, 244), 10.0, 0.25)
 
-    # Ensure accent / active border stays vivid and distinct on both extreme dark & light wallpapers
-    border_ac = mix(accent, (255, 255, 255), 0.08)
-    if sat(accent) < 0.12 and _srgb_lum(border_ac) > 0.35:
-        border_ac = _clamp_lum(border_ac, 0.14, 0.30)
-    if _wcag_cr(bg, border_ac) < 3.2:
-        bright_hue = _clamp_lum(accent, 0.18, 0.55) if sat(accent) >= 0.12 else fg
-        border_ac = _lift_contrast(bg, bright_hue, 3.2, 0.35)
-    if _wcag_cr(bg, border_ac) < 3.2:
-        border_ac = _lift_contrast(bg, fg, 3.2, 0.35)
+        border_ac = mix(accent, (255, 255, 255), 0.08)
+        if sat(accent) < 0.12 and _srgb_lum(border_ac) > 0.35:
+            border_ac = _clamp_lum(border_ac, 0.14, 0.30)
+        if _wcag_cr(bg, border_ac) < 3.2:
+            bright_hue = _clamp_lum(accent, 0.18, 0.55) if sat(accent) >= 0.12 else fg
+            border_ac = _lift_contrast(bg, bright_hue, 3.2, 0.35)
+        if _wcag_cr(bg, border_ac) < 3.2:
+            border_ac = _lift_contrast(bg, fg, 3.2, 0.35)
 
-    border_in = _lift_contrast(bg, accent, 1.48, 0.28)
-    if _wcag_cr(bg, border_in) < 1.48 or _wcag_cr(border_in, border_ac) < 1.8:
-        border_in = _lift_contrast(bg, fg, 1.48, 0.16)
-    if _wcag_cr(border_in, border_ac) < 1.8:
-        border_ac = _lift_contrast(border_in, (255, 255, 255), 2.0, 0.30)
+        border_in = _lift_contrast(bg, accent, 1.48, 0.28)
+        if _wcag_cr(bg, border_in) < 1.48 or _wcag_cr(border_in, border_ac) < 1.8:
+            border_in = _lift_contrast(bg, fg, 1.48, 0.16)
+        if _wcag_cr(border_in, border_ac) < 1.8:
+            border_ac = _lift_contrast(border_in, (255, 255, 255), 2.0, 0.30)
 
-    fg_dim = _lift_contrast(bar_bg, fg, 4.5, 0.56)
+        fg_dim = _lift_contrast(bar_bg, fg, 4.5, 0.56)
 
     tdir = CFG_HOME / "cruor-wm" / "themes"
     tdir.mkdir(parents=True, exist_ok=True)
@@ -774,9 +789,9 @@ def _save_conf(png_path: str, mode: str, output: str = "", *, clear: bool = Fals
             continue
         if clear and not output and sl.startswith(("wallpaper_output =", "wallpaper_output=")):
             continue
-        if output and s.startswith(("wallpaper_output =", "wallpaper_output=")):
+        if output and sl.startswith(("wallpaper_output =", "wallpaper_output=")):
             val = s.split("=", 1)[1].strip()
-            if val.split(",", 1)[0].strip().strip('"').strip("'") == output:
+            if val.split(",", 1)[0].strip().strip('"').strip("'").lower() == output.lower():
                 continue
         if s:
             kept.append(ln)
@@ -836,6 +851,8 @@ def main() -> int:
     ap.add_argument("--pick", nargs="?", const=str(Path.home() / "Pictures"), default="", help="Pick image via fuzzel")
     ap.add_argument("--blur", action="store_true", help="Also generate blurred copy for swaylock")
     ap.add_argument("--theme", action="store_true", help="Generate and apply cruor-theme palette from dominant colors")
+    ap.add_argument("--light", action="store_true", help="Force light theme palette when used with --theme")
+    ap.add_argument("--dark", action="store_true", help="Force dark theme palette when used with --theme")
     ap.add_argument("--clear", action="store_true", help="Clear wallpaper and show solid theme background")
     args = ap.parse_args()
 
@@ -880,9 +897,12 @@ def main() -> int:
             rt = os.environ.get("XDG_RUNTIME_DIR", f"/tmp/cruorwm-{os.getuid()}")
             wm_running = (Path(rt) / "cruorwm.sock").is_socket()
         _save_conf(str(cached_png), args.mode, args.output)
+        theme_applied = False
         if args.theme:
-            _extract_palette_theme(src)
-        if wm_running and shutil.which("cruorctl"):
+            want_light: bool | None = True if args.light else (False if args.dark else None)
+            _extract_palette_theme(src, light=want_light)
+            theme_applied = bool(shutil.which("cruor-theme"))
+        if wm_running and shutil.which("cruorctl") and not theme_applied:
             cmd = ["cruorctl", "wallpaper", str(cached_png), args.mode]
             if args.output:
                 cmd.append(args.output)

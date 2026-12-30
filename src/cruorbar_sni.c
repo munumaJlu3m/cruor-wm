@@ -321,7 +321,19 @@ static bool try_icon_file(struct cruor_sni *sni, struct cruor_sni_item *it, cons
 
 static void resolve_icon_name(struct cruor_sni *sni, struct cruor_sni_item *it) {
     if (!it->icon_name[0]) return;
-    if (it->icon_name[0] == '/' || strchr(it->icon_name, '/') != NULL || strstr(it->icon_name, "..") != NULL) {
+    if (strstr(it->icon_name, "..") != NULL) {
+        return;
+    }
+    if (it->icon_name[0] == '/') {
+        if (has_suffix_ci(it->icon_name, ".png") || has_suffix_ci(it->icon_name, ".svg")) {
+            struct stat st;
+            if (stat(it->icon_name, &st) == 0 && S_ISREG(st.st_mode)) {
+                try_icon_file(sni, it, it->icon_name);
+            }
+        }
+        return;
+    }
+    if (strchr(it->icon_name, '/') != NULL) {
         return;
     }
     char p[512];

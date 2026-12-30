@@ -35,6 +35,7 @@ struct cruor_theme {
     int bar_pos; /* 0=bottom, 1=top, 2=left, 3=right */
     int bar_size;
     bool bar_show_cpu;
+    bool bar_show_empty_workspaces;
     char bar_modules[192];
     char bar_sep[16];
     char font[96];

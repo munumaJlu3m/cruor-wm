@@ -245,13 +245,17 @@ EOF
 write_gtk_css() {
     gdir="$1"
     mkdir -p "$gdir"
+    prefer_dark=1
+    [ "${is_light:-0}" -eq 1 ] && prefer_dark=0
     if [ ! -f "$gdir/settings.ini" ]; then
         cat > "$gdir/settings.ini" <<EOF
 [Settings]
-gtk-application-prefer-dark-theme=1
+gtk-application-prefer-dark-theme=${prefer_dark}
 gtk-font-name=DejaVu Sans 10
 gtk-cursor-theme-size=24
 EOF
+    else
+        upsert_ini_keys "$gdir/settings.ini" "Settings" "gtk-application-prefer-dark-theme=${prefer_dark}"
     fi
     cat > "$gdir/cruor-theme.css" <<EOF
 @define-color cruor_bg ${bg};
@@ -281,13 +285,32 @@ EOF
 @define-color card_fg_color @cruor_fg;
 @define-color popover_bg_color @cruor_bar;
 @define-color popover_fg_color @cruor_fg;
+@define-color dialog_bg_color @cruor_bg;
+@define-color dialog_fg_color @cruor_fg;
 @define-color accent_bg_color @cruor_accent;
 @define-color accent_fg_color @cruor_accent_fg;
 @define-color accent_color @cruor_accent;
 
-window, .background, dialog {
+window, .background, dialog, notebook, notebook > header, notebook > stack,
+stack, scrolledwindow, viewport, frame > border, paned, box {
     background-color: @cruor_bg;
     color: @cruor_fg;
+}
+label {
+    color: inherit;
+}
+notebook > header > tabs > tab {
+    background-color: @cruor_bar;
+    color: @cruor_fg_dim;
+    border-radius: 0;
+}
+notebook > header > tabs > tab:checked {
+    background-color: @cruor_surface;
+    color: @cruor_fg;
+    border-bottom: 2px solid @cruor_accent;
+}
+separator {
+    background-color: @cruor_border_inactive;
 }
 headerbar, .titlebar, menubar, toolbar {
     background-color: @cruor_bar;
@@ -312,11 +335,17 @@ button:checked, button.suggested-action {
     background-color: @cruor_border_active;
     color: @cruor_accent_fg;
 }
-entry, textview, list, treeview {
+entry, textview, textview text, list, listview, row, treeview, columnview, spinbutton, combobox button, dropdown button {
     background-color: @cruor_bar;
     color: @cruor_fg;
     border: 1px solid @cruor_border_inactive;
     border-radius: 0;
+}
+scale trough, progressbar trough {
+    background-color: @cruor_surface;
+}
+scale highlight, progressbar progress {
+    background-color: @cruor_accent;
 }
 entry:focus {
     border-color: @cruor_accent;
@@ -394,8 +423,8 @@ apply_theme() {
     cp -f "$src" "$WM_CFG/theme.conf"
     printf '%s\n' "$name" > "$WM_CFG/current"
 
-    c1="$accent"; c2="#6fa87a"; c3="#d4a05c"; c4="#6b8eb8"; c5="#a074a8"; c6="#5da8a0"
-    b1="#e06c75"; b2="#8ec499"; b3="#e5ba78"; b4="#8ab0dc"; b5="#c196ca"; b6="#7ec7bf"
+    c1="#c75c65"; c2="#6fa87a"; c3="#d4a05c"; c4="#6b8eb8"; c5="#a074a8"; c6="#5da8a0"
+    b1="#e0747d"; b2="#8ec499"; b3="#e5ba78"; b4="#8ab0dc"; b5="#c196ca"; b6="#7ec7bf"
     case "$name" in
         dark-wine) c1="#c74357"; b1="#e06073"; c4="#7d8fb3"; b4="#9db0d4" ;;
         dust-rose) c1="#d16686"; b1="#ea89a6"; c5="#bf78ad"; b5="#dc99cc" ;;
@@ -414,14 +443,84 @@ apply_theme() {
         pure-bw) c1="#ffffff"; b1="#ffffff"; c2="#d4d4d4"; b2="#e8e8e8"; c3="#c0c0c0"; b3="#dcdcdc"; c4="#a8a8a8"; b4="#c8c8c8"; c5="#b8b8b8"; b5="#d4d4d4"; c6="#9c9c9c"; b6="#bebebe" ;;
     esac
     acc_fg="$fg"
+    fz_prompt="$accent"
     fz_sel="$border_inactive"
     fz_sel_fg="$fg"
     fz_sel_match="$accent"
+    is_light=0
+    acc_rgb="168;50;68"
+    ff_rgb="198;98;112"
+    if command -v python3 >/dev/null 2>&1; then
+        eval "$(python3 - "$bg" "$bar_bg" "$accent" "$fg" "$border_inactive" <<'PY'
+import sys
+
+def parse(h):
+    h = h.strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    if len(h) < 6:
+        return (0, 0, 0)
+    try:
+        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+    except ValueError:
+        return (0, 0, 0)
+
+def lum(c):
+    out = []
+    for ch in c:
+        v = ch / 255.0
+        out.append(v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * out[0] + 0.7152 * out[1] + 0.0722 * out[2]
+
+def cr(a, b):
+    la, lb = lum(a), lum(b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+def hx(c):
+    return f"#{c[0]:02x}{c[1]:02x}{c[2]:02x}"
+
+def mix(a, b, t):
+    return (int(a[0] * (1 - t) + b[0] * t), int(a[1] * (1 - t) + b[1] * t), int(a[2] * (1 - t) + b[2] * t))
+
+def best_fg(bg_c, pref):
+    for cand in (pref, (11, 9, 10), (255, 255, 255), (0, 0, 0)):
+        if cr(bg_c, cand) >= 4.5:
+            return cand
+    return (0, 0, 0) if cr(bg_c, (0, 0, 0)) >= cr(bg_c, (255, 255, 255)) else (255, 255, 255)
+
+def ensure_cr(base, col, target, min_cr=4.5):
+    if cr(base, col) >= min_cr:
+        return col
+    for step in range(1, 34):
+        cand = mix(col, target, min(1.0, step * 0.03))
+        if cr(base, cand) >= min_cr:
+            return cand
+    return target
+
+bg, bar_bg, acc, fg, sel = (parse(x) for x in sys.argv[1:6])
+acc_fg = best_fg(acc, fg)
+fz_target = (0, 0, 0) if lum(bar_bg) > 0.4 else (255, 255, 255)
+fz_prompt = ensure_cr(bar_bg, acc, fz_target, 4.5)
+bg_target = (0, 0, 0) if lum(bg) > 0.4 else (255, 255, 255)
+ff_col = ensure_cr(bg, fz_prompt, bg_target, 4.5)
+fz_sel_match = ensure_cr(sel, acc, best_fg(sel, fg), 4.5)
+is_light = 1 if lum(bg) > 0.4 else 0
+print(f"acc_fg={hx(acc_fg)}")
+print(f"fz_prompt={hx(fz_prompt)}")
+print(f"fz_sel_match={hx(fz_sel_match)}")
+print(f"is_light={is_light}")
+print(f"acc_rgb='{acc[0]};{acc[1]};{acc[2]}'")
+print(f"ff_rgb='{ff_col[0]};{ff_col[1]};{ff_col[2]}'")
+PY
+)"
+    fi
     if [ "$name" = "pure-bw" ]; then
         acc_fg="#000000"
         fz_sel="#ffffff"
         fz_sel_fg="#000000"
         fz_sel_match="#000000"
+        fz_prompt="#ffffff"
+        ff_rgb="255;255;255"
     fi
 
     if [ ! -f "$FOOT_CFG/foot.ini" ]; then
@@ -473,10 +572,10 @@ EOF
     upsert_ini_keys "$FUZZEL_CFG/fuzzel.ini" "colors" \
         "background=$(hex_no_hash "$bar_bg")ff" \
         "text=$(hex_to_rgba_no_hash "$fg" ff)" \
-        "prompt=$(hex_to_rgba_no_hash "$accent" ff)" \
+        "prompt=$(hex_to_rgba_no_hash "$fz_prompt" ff)" \
         "input=$(hex_to_rgba_no_hash "$fg" ff)" \
         "placeholder=$(hex_to_rgba_no_hash "${fg_dim:-$fg}" ff)" \
-        "match=$(hex_to_rgba_no_hash "$accent" ff)" \
+        "match=$(hex_to_rgba_no_hash "$fz_prompt" ff)" \
         "selection=$(hex_no_hash "$fz_sel")ff" \
         "selection-text=$(hex_to_rgba_no_hash "$fz_sel_fg" ff)" \
         "selection-match=$(hex_to_rgba_no_hash "$fz_sel_match" ff)" \
@@ -506,20 +605,31 @@ line-color=00000000
 indicator-radius=80
 indicator-thickness=6
 indicator-idle-visible
-hide-keyboard-layout
 show-failed-attempts
 EOF
     fi
     if ! grep -Eq '^indicator-idle-visible([[:space:]]|$)' "$SWAYLOCK_CFG/config"; then
         printf 'indicator-idle-visible\n' >> "$SWAYLOCK_CFG/config"
     fi
+    sed -i '/^hide-keyboard-layout[[:space:]]*$/d' "$SWAYLOCK_CFG/config"
     upsert_ini_keys "$SWAYLOCK_CFG/config" "" \
         "color=$(hex_no_hash "$bg")" \
         "inside-color=$(hex_to_rgba_no_hash "$bar_bg" ff)" \
+        "inside-ver-color=$(hex_to_rgba_no_hash "$surface" ff)" \
+        "inside-wrong-color=$(hex_to_rgba_no_hash "$bar_bg" ff)" \
+        "inside-clear-color=$(hex_to_rgba_no_hash "$surface" ff)" \
         "ring-color=$(hex_to_rgba_no_hash "$border_active" ff)" \
+        "ring-ver-color=$(hex_to_rgba_no_hash "$c4" ff)" \
+        "ring-wrong-color=$(hex_to_rgba_no_hash "$c1" ff)" \
+        "ring-clear-color=$(hex_to_rgba_no_hash "$c3" ff)" \
         "key-hl-color=$(hex_to_rgba_no_hash "$accent" ff)" \
-        "bs-hl-color=$(hex_to_rgba_no_hash "$accent" ff)" \
+        "bs-hl-color=$(hex_to_rgba_no_hash "$c3" ff)" \
+        "caps-lock-key-hl-color=$(hex_to_rgba_no_hash "$c3" ff)" \
+        "caps-lock-bs-hl-color=$(hex_to_rgba_no_hash "$c1" ff)" \
         "text-color=$(hex_to_rgba_no_hash "$fg" ff)" \
+        "text-ver-color=$(hex_to_rgba_no_hash "$fg" ff)" \
+        "text-wrong-color=$(hex_to_rgba_no_hash "$b1" ff)" \
+        "text-clear-color=$(hex_to_rgba_no_hash "$fg" ff)" \
         "separator-color=$(hex_to_rgba_no_hash "$surface" ff)" \
         "layout-bg-color=$(hex_to_rgba_no_hash "$bar_bg" cc)" \
         "layout-border-color=$(hex_to_rgba_no_hash "$border_active" aa)" \
@@ -569,18 +679,7 @@ EOF
         fi
     fi
 
-    ff_ansi="31"
-    case "$name" in
-        dark-pine|dry-moss) ff_ansi="32" ;;
-        storm-slate|deep-cobalt) ff_ansi="34" ;;
-        sea-glass|cold-mist) ff_ansi="36" ;;
-        burnt-amber|iron-rust|old-brass) ff_ansi="33" ;;
-        dark-plum|smoke-mauve|dust-rose) ff_ansi="35" ;;
-        ash-mono) ff_ansi="37" ;;
-        pure-bw) ff_ansi="97" ;;
-        *) ff_ansi="31" ;;
-    esac
-
+    ff_color="38;2;${ff_rgb}"
     if [ ! -f "$FASTFETCH_CFG/config.jsonc" ]; then
         cat > "$FASTFETCH_CFG/config.jsonc" <<EOF
 {
@@ -589,7 +688,7 @@ EOF
     "type": "file",
     "source": "/usr/share/cruor-wm/fastfetch/logo.txt",
     "color": {
-      "1": "${ff_ansi}"
+      "1": "${ff_color}"
     },
     "padding": {
       "top": 1,
@@ -600,8 +699,8 @@ EOF
   "display": {
     "separator": "  ",
     "color": {
-      "keys": "${ff_ansi}",
-      "title": "1;${ff_ansi}"
+      "keys": "${ff_color}",
+      "title": "1;${ff_color}"
     }
   },
   "modules": [
@@ -618,6 +717,25 @@ EOF
   ]
 }
 EOF
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 - "$FASTFETCH_CFG/config.jsonc" "$ff_color" <<'PY' 2>/dev/null || true
+import json, os, sys, tempfile
+from pathlib import Path
+
+p = Path(sys.argv[1])
+col = sys.argv[2]
+data = json.loads(p.read_text(encoding="utf-8"))
+if isinstance(data, dict):
+    data.setdefault("logo", {}).setdefault("color", {})["1"] = col
+    disp = data.setdefault("display", {}).setdefault("color", {})
+    disp["keys"] = col
+    disp["title"] = f"1;{col}"
+    fd, tmp = tempfile.mkstemp(prefix=".fastfetch.", dir=str(p.parent))
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, p)
+PY
     fi
 
     cat > "$LABWC_CFG/themerc-override" <<EOF
@@ -679,7 +797,7 @@ EOF
     if [ "$apply_sys" -eq 0 ]; then
         if command -v python3 >/dev/null 2>&1; then
             python3 - "$bg" "$fg" "$bar_bg" "$c1" "$c2" "$c3" "$c4" "$c5" "$c6" "$fg_dim" "$b1" "$b2" "$b3" "$b4" "$b5" "$b6" <<'PY' 2>/dev/null || true
-import os, sys
+import os, subprocess, sys
 from pathlib import Path
 colors = [c.strip() for c in sys.argv[1:]]
 if len(colors) != 16 or not all(c.startswith("#") and len(c) in (4, 7) for c in colors):
@@ -690,9 +808,16 @@ pal = [colors[2], colors[3], colors[4], colors[5], colors[6], colors[7], colors[
        colors[9], colors[10], colors[11], colors[12], colors[13], colors[14], colors[15], fg]
 for i, hx in enumerate(pal):
     seq += f"\033]4;{i};{hx}\007".encode()
+tmux_passthrough = False
+try:
+    tr = subprocess.run(["tmux", "show-options", "-gv", "allow-passthrough"], capture_output=True, text=True, timeout=1)
+    if tr.returncode == 0 and tr.stdout.strip() in ("on", "all"):
+        tmux_passthrough = True
+except (OSError, subprocess.SubprocessError):
+    pass
 uid = os.getuid()
 term_parents = {"foot", "footclient", "alacritty", "kitty", "st", "wezterm-gui", "ghostty", "xterm", "urxvt"}
-safe_pts = set()
+safe_pts = {}
 proc_dir = Path("/proc")
 if proc_dir.is_dir():
     for entry in proc_dir.iterdir():
@@ -704,21 +829,31 @@ if proc_dir.is_dir():
                 continue
             ppid = (entry / "stat").read_text(errors="ignore").rsplit(")", 1)[1].split()[1]
             pcomm = (proc_dir / ppid / "comm").read_text(errors="ignore").strip()
+            in_tmux = False
             if pcomm not in term_parents:
-                continue
+                if "tmux" in pcomm:
+                    in_tmux = True
+                else:
+                    continue
+            if not in_tmux:
+                env_raw = (entry / "environ").read_bytes()
+                in_tmux = b"\x00TMUX=" in env_raw or env_raw.startswith(b"TMUX=")
             tty = os.readlink(entry / "fd" / "0")
             if tty.startswith("/dev/pts/"):
-                safe_pts.add(tty)
+                safe_pts[tty] = safe_pts.get(tty, False) or in_tmux
         except (OSError, IndexError, ValueError):
             continue
+tmux_seq = b"\033Ptmux;" + seq.replace(b"\033", b"\033\033") + b"\033\\"
 for tty in sorted(safe_pts):
     try:
         st = os.stat(tty)
         if st.st_uid != uid:
             continue
+        if safe_pts[tty] and not tmux_passthrough:
+            continue
         fd = os.open(tty, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
         try:
-            os.write(fd, seq)
+            os.write(fd, tmux_seq if safe_pts[tty] else seq)
         finally:
             os.close(fd)
     except OSError:
@@ -744,6 +879,16 @@ PY
         fi
         if pgrep -x labwc >/dev/null 2>&1; then
             labwc --reconfigure 2>/dev/null || true
+        fi
+        if pgrep -x btop >/dev/null 2>&1; then
+            pkill -USR2 -x btop 2>/dev/null || true
+        fi
+        if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v gsettings >/dev/null 2>&1; then
+            if [ "${is_light:-0}" -eq 1 ]; then
+                gsettings set org.gnome.desktop.interface color-scheme 'default' >/dev/null 2>&1 || true
+            else
+                gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' >/dev/null 2>&1 || true
+            fi
         fi
     fi
 }
