@@ -120,7 +120,12 @@ run_startup() {
     ensure_audio_proc pipewire-pulse 1
     ensure_audio_proc wireplumber 1
     if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
-        if command -v gsettings >/dev/null 2>&1; then
+        _wm_conf="${CFG_HOME}/cruor-wm/cruorwm.conf"
+        _theme_global=0
+        if [ -f "$_wm_conf" ] && grep -Eiq '^[[:space:]]*theme_global[[:space:]]*=[[:space:]]*(true|yes|on|1)[[:space:]]*$' "$_wm_conf"; then
+            _theme_global=1
+        fi
+        if [ "$_theme_global" -eq 1 ] && command -v gsettings >/dev/null 2>&1; then
             gtk_ini="${CFG_HOME}/gtk-3.0/settings.ini"
             if [ -f "$gtk_ini" ] && grep -q '^gtk-application-prefer-dark-theme=0' "$gtk_ini"; then
                 gsettings set org.gnome.desktop.interface color-scheme 'default' >/dev/null 2>&1 || true
@@ -178,12 +183,17 @@ run_startup() {
     if command -v mako >/dev/null 2>&1; then
         (
             tries=0
+            mako_cfg="${CFG_HOME}/cruor-wm/generated/mako.conf"
             while [ "$tries" -lt 10 ]; do
                 wm_alive || exit 0
                 if pgrep -u "$UID_NUM" -x mako >/dev/null 2>&1; then
                     exit 0
                 fi
-                mako
+                if [ -r "$mako_cfg" ]; then
+                    mako -c "$mako_cfg"
+                else
+                    mako
+                fi
                 rc=$?
                 [ "$rc" -eq 0 ] && exit 0
                 if pgrep -u "$UID_NUM" -x mako >/dev/null 2>&1; then

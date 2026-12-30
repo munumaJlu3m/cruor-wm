@@ -32,7 +32,8 @@
 #include <wayland-client.h>
 
 #define NUM_WS 6
-#define MAX_HITBOX 64
+#define MAX_HITBOX 96
+#define MAX_TASKS 24
 #define MAX_POP_ITEMS 48
 #define MAX_OUTPUTS 16
 #define ASYNC_TIMEOUT_MS 1500
@@ -85,6 +86,15 @@ enum hitbox_action {
     ACT_TRAY,
     ACT_CLOCK,
     ACT_MIN,
+    ACT_TASK,
+};
+
+struct task_item {
+    int idx;
+    bool focused;
+    bool minimized;
+    char app[64];
+    char title[192];
 };
 
 struct hitbox {
@@ -140,11 +150,16 @@ struct bar_output {
     char title[160];
     int min_count;
     int win_count;
+    struct task_item tasks[MAX_TASKS];
+    int n_tasks;
+    struct task_item pending_tasks[MAX_TASKS];
+    int n_pending_tasks;
+    bool in_tasks;
     int applied_pos;
     int applied_size;
     bool configured;
     bool need_redraw;
-    char last_sig[1152];
+    char last_sig[2048];
     struct hitbox boxes[MAX_HITBOX];
     int n_boxes;
     double px, py;
@@ -174,6 +189,14 @@ struct bar_state {
     struct wp_viewport *pop_bg_viewport;
     int pop_bg_w, pop_bg_h;
     bool pop_bg_configured;
+    struct shm_slot tip_slot;
+    struct wl_surface *tip_surface;
+    struct zwlr_layer_surface_v1 *tip_layer;
+    struct bar_output *tip_output;
+    int tip_w, tip_h;
+    int tip_anchor_x, tip_anchor_y;
+    bool tip_configured;
+    bool tip_is_task;
     struct bar_output *pop_output;
     enum popup_kind pop_kind;
     int pop_w, pop_h;
@@ -242,8 +265,10 @@ struct bar_state {
     bool have_makoctl;
     bool have_playerctl;
     bool have_iwctl;
-    char hover_tooltip[96];
+    char hover_tooltip[200];
     struct bar_output *hover_output;
+    int hover_anchor_x;
+    int hover_anchor_y;
     bool audio_ready_seen;
     unsigned audio_retry_ticks;
     unsigned tick;
@@ -1478,10 +1503,14 @@ static void apply_layer_layout_all(struct bar_state *st) {
     }
 }
 
+static void hide_tooltip(struct bar_state *st);
+static void show_tooltip(struct bar_state *st, struct bar_output *bo, const char *text, int ax, int ay, bool is_task);
+
 static void destroy_bar_output(struct bar_output *bo) {
     if (!bo) return;
     struct bar_state *st = bo->st;
     if (st->pop_output == bo) close_popup(st);
+    if (st->tip_output == bo) hide_tooltip(st);
     if (st->pointer_output == bo) st->pointer_output = NULL;
     if (st->hover_output == bo) {
         st->hover_output = NULL;
@@ -1599,6 +1628,51 @@ static bool format_module_text(struct bar_output *bo, const char *m, const char 
         return false;
     }
     return text[0] != '\0';
+}
+
+static void short_app_label(const char *app, const char *title, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    const char *src = (app && app[0]) ? app : ((title && title[0]) ? title : "");
+    while (*src == ' ' || *src == '\t') src++;
+    if (!*src) return;
+    char tmp[192];
+    snprintf(tmp, sizeof(tmp), "%s", src);
+    size_t len = strlen(tmp);
+    while (len > 0 && (tmp[len - 1] == ' ' || tmp[len - 1] == '\t')) tmp[--len] = '\0';
+    const char *p = tmp;
+    const char *slash = strrchr(p, '/');
+    if (slash && slash[1]) p = slash + 1;
+    size_t plen = strlen(p);
+    if (plen > 8 && strcmp(p + plen - 8, ".desktop") == 0) {
+        tmp[strlen(tmp) - 8] = '\0';
+    }
+    if (app && app[0]) {
+        int dots = 0;
+        for (const char *c = p; *c; c++) {
+            if (*c == '.') dots++;
+        }
+        bool rdns = (dots >= 2) ||
+                    strncmp(p, "org.", 4) == 0 ||
+                    strncmp(p, "com.", 4) == 0 ||
+                    strncmp(p, "net.", 4) == 0 ||
+                    strncmp(p, "io.", 3) == 0 ||
+                    strncmp(p, "dev.", 4) == 0;
+        if (rdns) {
+            const char *ld = strrchr(p, '.');
+            if (ld && ld[1]) p = ld + 1;
+        }
+    } else {
+        const char *dash = strstr(p, " — ");
+        if (!dash) dash = strstr(p, " - ");
+        if (dash && (size_t)(dash - p) >= 2 && (size_t)(dash - p) < cap) {
+            size_t n = (size_t)(dash - p);
+            memcpy(out, p, n);
+            out[n] = '\0';
+            return;
+        }
+    }
+    snprintf(out, cap, "%s", p);
 }
 
 static void render_horizontal(struct bar_output *bo, cairo_t *cr, PangoLayout *layout,
@@ -1838,19 +1912,86 @@ static void render_horizontal(struct bar_output *bo, cairo_t *cr, PangoLayout *l
 
     x += 10;
     double avail_w = rx - 14 - x;
-    char title_disp[192];
-    const char *shown_title = title;
-    if (st->hover_output == bo && st->hover_tooltip[0]) {
-        shown_title = st->hover_tooltip;
-    } else if (title[0] && bo->win_count > 1) {
-        snprintf(title_disp, sizeof(title_disp), "[%d] %s", bo->win_count, title);
-        shown_title = title_disp;
-    }
-    if (shown_title[0] && avail_w > 32) {
+    if (bo->n_tasks > 0 && avail_w > 32) {
+        double gap = 4.0;
+        double min_w = 48.0;
+        int show_n = bo->n_tasks;
+        int max_fit = (int)((avail_w + gap) / (min_w + gap));
+        if (max_fit < 1) max_fit = 1;
+        if (show_n > max_fit) show_n = max_fit;
+        double btn_w = (avail_w - gap * (show_n - 1)) / (double)show_n;
+        if (btn_w > 168.0) btn_w = 168.0;
+        if (btn_w < 28.0) btn_w = 28.0;
+        int start_i = 0;
+        if (show_n < bo->n_tasks) {
+            for (int ti = 0; ti < bo->n_tasks; ti++) {
+                if (bo->tasks[ti].focused) {
+                    if (ti >= show_n) start_i = ti - show_n + 1;
+                    break;
+                }
+            }
+        }
+        double bx = x;
+        for (int k = 0; k < show_n; k++) {
+            const struct task_item *tk = &bo->tasks[start_i + k];
+            double by0 = 3.0;
+            double bh0 = bo->height - 6.0;
+            if (tk->focused) {
+                set_hex_src(cr, st->theme.surface_hex, 1.0);
+                cairo_rectangle(cr, bx, by0, btn_w, bh0);
+                cairo_fill(cr);
+                set_hex_src(cr, st->theme.accent_hex, 1.0);
+                cairo_rectangle(cr, bx, ws_bar_y, btn_w, 2);
+                cairo_fill(cr);
+            } else if (tk->minimized) {
+                set_hex_src(cr, st->theme.surface_hex, 0.28);
+                cairo_rectangle(cr, bx, by0, btn_w, bh0);
+                cairo_fill(cr);
+                set_hex_src(cr, st->theme.border_inactive_hex, 0.55);
+                cairo_set_line_width(cr, 1.0);
+                cairo_rectangle(cr, bx + 0.5, by0 + 0.5, btn_w - 1.0, bh0 - 1.0);
+                cairo_stroke(cr);
+            } else {
+                set_hex_src(cr, st->theme.surface_hex, 0.45);
+                cairo_rectangle(cr, bx, by0, btn_w, bh0);
+                cairo_fill(cr);
+                set_hex_src(cr, st->theme.border_inactive_hex, 0.85);
+                cairo_rectangle(cr, bx, ws_occ_y, btn_w, 1);
+                cairo_fill(cr);
+            }
+            char short_lbl[64];
+            short_app_label(tk->app, tk->title, short_lbl, sizeof(short_lbl));
+            double pad_x = (btn_w >= 64.0) ? 8.0 : 4.0;
+            double text_w = btn_w - pad_x * 2.0;
+            if (text_w > 6.0 && short_lbl[0]) {
+                pango_layout_set_width(layout, (int)(text_w * PANGO_SCALE));
+                pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+                const char *fg_hex = tk->focused ? st->theme.fg_hex :
+                                     (tk->minimized ? st->theme.fg_dim_hex : st->theme.fg_hex);
+                double alpha = tk->minimized ? 0.58 : (tk->focused ? 1.0 : 0.86);
+                cairo_save(cr);
+                pango_layout_set_text(layout, short_lbl, -1);
+                int lw = 0, lh = 0;
+                pango_layout_get_pixel_size(layout, &lw, &lh);
+                double tx = bx + pad_x;
+                double ty = (bo->height - lh) * 0.5;
+                set_hex_src(cr, fg_hex, alpha);
+                cairo_move_to(cr, tx, ty);
+                pango_cairo_show_layout(cr, layout);
+                cairo_restore(cr);
+                pango_layout_set_width(layout, -1);
+                pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_NONE);
+            }
+            if (bo->n_boxes < MAX_HITBOX) {
+                bo->boxes[bo->n_boxes++] = (struct hitbox){(int)bx, 0, (int)(bx + btn_w), bo->height, ACT_TASK, tk->idx};
+            }
+            bx += btn_w + gap;
+        }
+    } else if (title[0] && avail_w > 32) {
         int title_w = 0;
         pango_layout_set_width(layout, (int)(avail_w * PANGO_SCALE));
         pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
-        draw_text_box(cr, layout, shown_title, x, 0, bo->height, st->theme.fg_hex, &title_w);
+        draw_text_box(cr, layout, title, x, 0, bo->height, st->theme.fg_hex, &title_w);
         pango_layout_set_width(layout, -1);
         pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_NONE);
 
@@ -1944,21 +2085,57 @@ static void render_vertical(struct bar_output *bo, cairo_t *cr, PangoLayout *lay
         y += 26;
     }
 
-    const char *v_tip = (st->hover_output == bo && st->hover_tooltip[0]) ? st->hover_tooltip : "";
-    const char *v_title = v_tip[0] ? v_tip : (bo->has_outstate ? bo->title : st->title);
-    if (v_title[0]) {
-        y += 6;
+    if (bo->n_tasks > 0) {
+        y += 4;
         if (st->font_small) pango_layout_set_font_description(layout, st->font_small);
-        set_hex_src(cr, st->theme.surface_hex, v_tip[0] ? 1.0 : 0.7);
-        cairo_rectangle(cr, 4, y, bo->width - 8, 22);
-        cairo_fill(cr);
-        pango_layout_set_width(layout, (int)((bo->width - 12) * PANGO_SCALE));
-        pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
-        draw_text_centered(cr, layout, v_title, 6, y, bo->width - 12, 22,
-                           v_tip[0] ? st->theme.accent_hex : st->theme.fg_hex);
-        pango_layout_set_width(layout, -1);
-        pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_NONE);
-        y += 26;
+        int max_vt = bo->n_tasks < 6 ? bo->n_tasks : 6;
+        for (int ti = 0; ti < max_vt && y + 24 < bo->height - 150; ti++) {
+            const struct task_item *tk = &bo->tasks[ti];
+            double rh = 22.0;
+            if (tk->focused) {
+                set_hex_src(cr, st->theme.surface_hex, 1.0);
+                cairo_rectangle(cr, 4, y, bo->width - 8, rh);
+                cairo_fill(cr);
+                set_hex_src(cr, st->theme.accent_hex, 1.0);
+                cairo_rectangle(cr, edge_x, y, 2, rh);
+                cairo_fill(cr);
+            } else if (tk->minimized) {
+                set_hex_src(cr, st->theme.surface_hex, 0.25);
+                cairo_rectangle(cr, 4, y, bo->width - 8, rh);
+                cairo_fill(cr);
+            } else {
+                set_hex_src(cr, st->theme.surface_hex, 0.45);
+                cairo_rectangle(cr, 4, y, bo->width - 8, rh);
+                cairo_fill(cr);
+            }
+            char short_lbl[64];
+            short_app_label(tk->app, tk->title, short_lbl, sizeof(short_lbl));
+            pango_layout_set_width(layout, (int)((bo->width - 14) * PANGO_SCALE));
+            pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+            draw_text_centered(cr, layout, short_lbl, 6, y, bo->width - 12, rh,
+                               tk->minimized ? st->theme.fg_dim_hex : st->theme.fg_hex);
+            pango_layout_set_width(layout, -1);
+            pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_NONE);
+            if (bo->n_boxes < MAX_HITBOX) {
+                bo->boxes[bo->n_boxes++] = (struct hitbox){4, (int)y, bo->width - 4, (int)(y + rh), ACT_TASK, tk->idx};
+            }
+            y += rh + 3;
+        }
+    } else {
+        const char *v_title = bo->has_outstate ? bo->title : st->title;
+        if (v_title[0]) {
+            y += 6;
+            if (st->font_small) pango_layout_set_font_description(layout, st->font_small);
+            set_hex_src(cr, st->theme.surface_hex, 0.7);
+            cairo_rectangle(cr, 4, y, bo->width - 8, 22);
+            cairo_fill(cr);
+            pango_layout_set_width(layout, (int)((bo->width - 12) * PANGO_SCALE));
+            pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+            draw_text_centered(cr, layout, v_title, 6, y, bo->width - 12, 22, st->theme.fg_hex);
+            pango_layout_set_width(layout, -1);
+            pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_NONE);
+            y += 26;
+        }
     }
 
     double top_limit = y + 10.0;
@@ -2133,17 +2310,24 @@ static void render_bar_output(struct bar_output *bo, bool force) {
     const char *title = bo->has_outstate ? bo->title : st->title;
 
     bool osd_active = (st->osd_until_ms > now_mono_ms() && st->osd_label[0]);
-    const char *hover_sig = (st->hover_output == bo && st->hover_tooltip[0]) ? st->hover_tooltip : "";
-    char sig[1152];
+    unsigned task_hash = 2166136261u;
+    for (int ti = 0; ti < bo->n_tasks; ti++) {
+        const struct task_item *tk = &bo->tasks[ti];
+        task_hash ^= (unsigned)tk->idx; task_hash *= 16777619u;
+        task_hash ^= (unsigned)(tk->focused ? 2 : 0) | (unsigned)(tk->minimized ? 1 : 0); task_hash *= 16777619u;
+        for (const char *p = tk->app; *p; p++) { task_hash ^= (unsigned char)*p; task_hash *= 16777619u; }
+        for (const char *p = tk->title; *p; p++) { task_hash ^= (unsigned char)*p; task_hash *= 16777619u; }
+    }
+    char sig[2048];
     snprintf(sig, sizeof(sig),
-             "%dx%d@%d|%s|%s|%s|%d|%d|%u|%u|%d|%d|%s|%s|%s|%s|%d|%d|%d|%d|%d|%s|%s|%s|%s|%d|%s|%s|%u|%s|%d|%s",
+             "%dx%d@%d|%s|%s|%s|%d|%d|%u|%u|%d|%d|%u|%s|%s|%s|%s|%d|%d|%d|%d|%d|%s|%s|%s|%s|%d|%s|%s|%u|%s|%d",
              bo->width, bo->height, sc, st->theme.name, st->theme.bar_modules, st->theme.bar_sep,
-             (int)st->theme.bar_show_empty_workspaces, cur_ws, occ_mask, urg_mask, bo->min_count, bo->win_count,
-             mode_tag, st->kb_tag, layout_tag, title,
+             (int)st->theme.bar_show_empty_workspaces, cur_ws, occ_mask, urg_mask, bo->min_count, bo->n_tasks,
+             task_hash, mode_tag, st->kb_tag, layout_tag, title,
              st->cpu_pct, st->temp_c, (int)st->has_bat, st->bat_pct, (int)st->bat_charging,
              st->vol_str, st->net_str, st->bt_str, st->mpris_str, (int)st->dnd_active,
              clock_s, ram_s, cruor_sni_rev(st->sni),
-             osd_active ? st->osd_label : "", osd_active ? st->osd_pct : -1, hover_sig);
+             osd_active ? st->osd_label : "", osd_active ? st->osd_pct : -1);
     if (!force && strcmp(sig, bo->last_sig) == 0) {
         bo->need_redraw = false;
         return;
@@ -2186,6 +2370,211 @@ static void render_bar_output(struct bar_output *bo, bool force) {
     wl_surface_commit(bo->surface);
     snprintf(bo->last_sig, sizeof(bo->last_sig), "%s", sig);
     bo->need_redraw = false;
+}
+
+static void render_tooltip(struct bar_state *st) {
+    if (!st->tip_surface || !st->tip_layer || !st->tip_configured || !st->hover_tooltip[0]) return;
+    if (st->tip_slot.busy) return;
+    struct bar_output *bo = st->tip_output;
+    int sc = (bo && bo->scale > 0) ? bo->scale : 1;
+    int pw = st->tip_w * sc;
+    int ph = st->tip_h * sc;
+    if (pw <= 0 || ph <= 0) return;
+    int stride = pw * 4;
+    size_t sz = (size_t)stride * (size_t)ph;
+    if (st->tip_slot.width != pw || st->tip_slot.height != ph || !st->tip_slot.buf) {
+        free_slot(&st->tip_slot);
+        int fd = create_shm_file(sz);
+        if (fd < 0) return;
+        void *mem = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (mem == MAP_FAILED) { close(fd); return; }
+        struct wl_shm_pool *pool = wl_shm_create_pool(st->shm, fd, (int32_t)sz);
+        if (!pool) { munmap(mem, sz); close(fd); return; }
+        struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, pw, ph, stride, WL_SHM_FORMAT_ARGB8888);
+        wl_shm_pool_destroy(pool);
+        close(fd);
+        if (!buf) { munmap(mem, sz); return; }
+        wl_buffer_add_listener(buf, &buf_listener, &st->tip_slot);
+        st->tip_slot.buf = buf;
+        st->tip_slot.data = mem;
+        st->tip_slot.size = sz;
+        st->tip_slot.width = pw;
+        st->tip_slot.height = ph;
+    }
+    cairo_surface_t *cs = cairo_image_surface_create_for_data(
+        st->tip_slot.data, CAIRO_FORMAT_ARGB32, pw, ph, stride);
+    cairo_t *cr = cairo_create(cs);
+    cairo_scale(cr, (double)sc, (double)sc);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    set_hex_src(cr, st->theme.bar_bg_hex, 0.97);
+    cairo_rectangle(cr, 0, 0, st->tip_w, st->tip_h);
+    cairo_fill(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    set_hex_src(cr, st->theme.border_active_hex, 1.0);
+    cairo_set_line_width(cr, 1.0);
+    cairo_rectangle(cr, 0.5, 0.5, st->tip_w - 1.0, st->tip_h - 1.0);
+    cairo_stroke(cr);
+
+    PangoLayout *layout = pango_cairo_create_layout(cr);
+    if (st->font_small) pango_layout_set_font_description(layout, st->font_small);
+    else if (st->font_main) pango_layout_set_font_description(layout, st->font_main);
+    int tw = st->tip_w - 16;
+    if (tw < 16) tw = 16;
+    pango_layout_set_width(layout, tw * PANGO_SCALE);
+    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+    draw_text_box(cr, layout, st->hover_tooltip, 8, 0, st->tip_h, st->theme.fg_hex, NULL);
+    pango_layout_set_width(layout, -1);
+    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_NONE);
+    g_object_unref(layout);
+    cairo_destroy(cr);
+    cairo_surface_destroy(cs);
+
+    st->tip_slot.busy = true;
+    wl_surface_set_buffer_scale(st->tip_surface, sc);
+    wl_surface_attach(st->tip_surface, st->tip_slot.buf, 0, 0);
+    wl_surface_damage_buffer(st->tip_surface, 0, 0, pw, ph);
+    wl_surface_commit(st->tip_surface);
+}
+
+static void tip_configure(void *data, struct zwlr_layer_surface_v1 *ls,
+                          uint32_t serial, uint32_t w, uint32_t h) {
+    struct bar_state *st = data;
+    zwlr_layer_surface_v1_ack_configure(ls, serial);
+    if (w > 0) st->tip_w = (int)w;
+    if (h > 0) st->tip_h = (int)h;
+    st->tip_configured = true;
+    render_tooltip(st);
+}
+
+static void tip_closed(void *data, struct zwlr_layer_surface_v1 *ls) {
+    (void)ls;
+    hide_tooltip((struct bar_state *)data);
+}
+
+static const struct zwlr_layer_surface_v1_listener tip_listener = {
+    .configure = tip_configure,
+    .closed = tip_closed,
+};
+
+static void hide_tooltip(struct bar_state *st) {
+    if (st->tip_layer) {
+        zwlr_layer_surface_v1_destroy(st->tip_layer);
+        st->tip_layer = NULL;
+    }
+    if (st->tip_surface) {
+        wl_surface_destroy(st->tip_surface);
+        st->tip_surface = NULL;
+    }
+    free_slot(&st->tip_slot);
+    st->tip_output = NULL;
+    st->tip_w = 0;
+    st->tip_h = 0;
+    st->tip_configured = false;
+    st->tip_is_task = false;
+    st->hover_tooltip[0] = '\0';
+    st->hover_output = NULL;
+}
+
+static void measure_tooltip_size(struct bar_state *st, struct bar_output *bo,
+                                 const char *text, int *out_w, int *out_h) {
+    cairo_surface_t *tmp = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 4, 4);
+    cairo_t *cr = cairo_create(tmp);
+    PangoLayout *layout = pango_cairo_create_layout(cr);
+    if (st->font_small) pango_layout_set_font_description(layout, st->font_small);
+    else if (st->font_main) pango_layout_set_font_description(layout, st->font_main);
+    pango_layout_set_text(layout, text, -1);
+    int lw = 0, lh = 0;
+    pango_layout_get_pixel_size(layout, &lw, &lh);
+    g_object_unref(layout);
+    cairo_destroy(cr);
+    cairo_surface_destroy(tmp);
+    int max_w = (bo && bo->width > 120) ? (bo->width - 16) : 560;
+    if (max_w > 560) max_w = 560;
+    if (st->theme.bar_pos >= 2) max_w = 420;
+    int w = lw + 18;
+    if (w < 44) w = 44;
+    if (w > max_w) w = max_w;
+    int h = lh + 10;
+    if (h < 22) h = 22;
+    *out_w = w;
+    *out_h = h;
+}
+
+static void show_tooltip(struct bar_state *st, struct bar_output *bo,
+                         const char *text, int ax, int ay, bool is_task) {
+    if (!text || !text[0] || !bo || !st->compositor || !st->layer_shell) {
+        hide_tooltip(st);
+        return;
+    }
+    if (st->tip_output == bo && strcmp(st->hover_tooltip, text) == 0 &&
+        st->tip_anchor_x == ax && st->tip_anchor_y == ay && st->tip_layer) {
+        st->tip_is_task = is_task;
+        return;
+    }
+    if (st->tip_output != bo) {
+        hide_tooltip(st);
+    }
+    snprintf(st->hover_tooltip, sizeof(st->hover_tooltip), "%s", text);
+    st->hover_output = bo;
+    st->hover_anchor_x = ax;
+    st->hover_anchor_y = ay;
+    st->tip_output = bo;
+    st->tip_anchor_x = ax;
+    st->tip_anchor_y = ay;
+    st->tip_is_task = is_task;
+
+    int old_tw = st->tip_w, old_th = st->tip_h;
+    int tw = 120, th = 24;
+    measure_tooltip_size(st, bo, st->hover_tooltip, &tw, &th);
+    st->tip_w = tw;
+    st->tip_h = th;
+
+    uint32_t anchor = 0;
+    int mtop = 0, mright = 0, mbot = 0, mleft = 0;
+    if (st->theme.bar_pos == 1 || st->theme.bar_pos == 0) {
+        int out_w = bo->width > 0 ? bo->width : 1920;
+        int want_l = ax;
+        if (want_l < 4) want_l = 4;
+        if (want_l > out_w - tw - 4) want_l = (out_w > tw + 8) ? (out_w - tw - 4) : 4;
+        anchor = (st->theme.bar_pos == 1 ? ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP : ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM) |
+                 ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT;
+        if (st->theme.bar_pos == 1) mtop = bo->height + 4;
+        else mbot = bo->height + 4;
+        mleft = want_l;
+    } else {
+        int out_h = bo->height > 0 ? bo->height : 1080;
+        int want_t = ay;
+        if (want_t < 4) want_t = 4;
+        if (want_t > out_h - th - 4) want_t = (out_h > th + 8) ? (out_h - th - 4) : 4;
+        anchor = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+                 (st->theme.bar_pos == 2 ? ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT : ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        if (st->theme.bar_pos == 2) mleft = bo->width + 4;
+        else mright = bo->width + 4;
+        mtop = want_t;
+    }
+
+    if (!st->tip_surface || !st->tip_layer) {
+        st->tip_configured = false;
+        st->tip_surface = wl_compositor_create_surface(st->compositor);
+        struct wl_region *empty = wl_compositor_create_region(st->compositor);
+        wl_surface_set_input_region(st->tip_surface, empty);
+        wl_region_destroy(empty);
+        st->tip_layer = zwlr_layer_shell_v1_get_layer_surface(
+            st->layer_shell, st->tip_surface, bo->wl_output,
+            ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "cruorbar-tooltip");
+        zwlr_layer_surface_v1_add_listener(st->tip_layer, &tip_listener, st);
+        zwlr_layer_surface_v1_set_exclusive_zone(st->tip_layer, -1);
+        zwlr_layer_surface_v1_set_keyboard_interactivity(
+            st->tip_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    }
+    zwlr_layer_surface_v1_set_anchor(st->tip_layer, anchor);
+    zwlr_layer_surface_v1_set_size(st->tip_layer, (uint32_t)tw, (uint32_t)th);
+    zwlr_layer_surface_v1_set_margin(st->tip_layer, mtop, mright, mbot, mleft);
+    if (st->tip_surface && st->tip_layer && st->tip_configured && tw == old_tw && th == old_th) {
+        render_tooltip(st);
+        return;
+    }
+    wl_surface_commit(st->tip_surface);
 }
 
 static void close_popup(struct bar_state *st) {
@@ -2662,6 +3051,44 @@ static struct bar_output *find_output_by_surface(struct bar_state *st, struct wl
     return NULL;
 }
 
+static void update_hover_tooltip(struct bar_state *st, struct bar_output *bo) {
+    if (!st || !bo) return;
+    int ix = (int)bo->px, iy = (int)bo->py;
+    const char *tip = "";
+    int ax = 0, ay = 0;
+    bool is_task = false;
+    for (int i = 0; i < bo->n_boxes; i++) {
+        const struct hitbox *b = &bo->boxes[i];
+        if (ix >= b->x0 && ix <= b->x1 && iy >= b->y0 && iy <= b->y1) {
+            if (b->act == ACT_TASK) {
+                for (int ti = 0; ti < bo->n_tasks; ti++) {
+                    if (bo->tasks[ti].idx == b->param) {
+                        tip = bo->tasks[ti].title[0] ? bo->tasks[ti].title : bo->tasks[ti].app;
+                        ax = b->x0;
+                        ay = b->y0;
+                        is_task = true;
+                        break;
+                    }
+                }
+                break;
+            } else if (b->act == ACT_TRAY) {
+                const struct cruor_sni_item *it = cruor_sni_get(st->sni, b->param);
+                if (it) {
+                    tip = it->tooltip[0] ? it->tooltip : it->label;
+                    ax = b->x0;
+                    ay = b->y0;
+                }
+                break;
+            }
+        }
+    }
+    if (tip[0]) {
+        show_tooltip(st, bo, tip, ax, ay, is_task);
+    } else if (st->tip_layer || st->hover_tooltip[0]) {
+        hide_tooltip(st);
+    }
+}
+
 static void pointer_enter(void *data, struct wl_pointer *p, uint32_t serial,
                           struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
     (void)p; (void)serial;
@@ -2678,6 +3105,7 @@ static void pointer_enter(void *data, struct wl_pointer *p, uint32_t serial,
         if (st->pointer_output) {
             st->pointer_output->px = wl_fixed_to_double(x);
             st->pointer_output->py = wl_fixed_to_double(y);
+            update_hover_tooltip(st, st->pointer_output);
         }
     }
 }
@@ -2689,10 +3117,8 @@ static void pointer_leave(void *data, struct wl_pointer *p, uint32_t serial, str
     st->scroll_dir = 0;
     if (st->pop_surface && s == st->pop_surface) st->pointer_on_pop = false;
     else if (st->pointer_output && st->pointer_output->surface == s) {
-        if (st->hover_output == st->pointer_output && st->hover_tooltip[0]) {
-            st->hover_tooltip[0] = '\0';
-            st->hover_output = NULL;
-            st->pointer_output->need_redraw = true;
+        if (st->hover_output == st->pointer_output || st->tip_layer) {
+            hide_tooltip(st);
         }
         st->pointer_output = NULL;
     }
@@ -2708,21 +3134,7 @@ static void pointer_motion(void *data, struct wl_pointer *p, uint32_t t, wl_fixe
         struct bar_output *bo = st->pointer_output;
         bo->px = wl_fixed_to_double(x);
         bo->py = wl_fixed_to_double(y);
-        int ix = (int)bo->px, iy = (int)bo->py;
-        const char *tip = "";
-        for (int i = 0; i < bo->n_boxes; i++) {
-            const struct hitbox *b = &bo->boxes[i];
-            if (b->act == ACT_TRAY && ix >= b->x0 && ix <= b->x1 && iy >= b->y0 && iy <= b->y1) {
-                const struct cruor_sni_item *it = cruor_sni_get(st->sni, b->param);
-                if (it) tip = it->tooltip[0] ? it->tooltip : it->label;
-                break;
-            }
-        }
-        if (strcmp(st->hover_tooltip, tip) != 0 || (tip[0] && st->hover_output != bo)) {
-            snprintf(st->hover_tooltip, sizeof(st->hover_tooltip), "%s", tip);
-            st->hover_output = tip[0] ? bo : NULL;
-            bo->need_redraw = true;
-        }
+        update_hover_tooltip(st, bo);
     }
 }
 
@@ -2814,8 +3226,25 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial,
             }
             if (b->act == ACT_APPS) {
                 close_popup(st);
-                char *argv[] = {"fuzzel", NULL};
-                spawn_argv(argv);
+                hide_tooltip(st);
+                const char *xdg = getenv("XDG_CONFIG_HOME");
+                const char *home = getenv("HOME");
+                char fcfg[512] = {0};
+                if (xdg && *xdg) snprintf(fcfg, sizeof(fcfg), "%s/cruor-wm/generated/fuzzel.ini", xdg);
+                else if (home && *home) snprintf(fcfg, sizeof(fcfg), "%s/.config/cruor-wm/generated/fuzzel.ini", home);
+                if (fcfg[0] && access(fcfg, R_OK) == 0) {
+                    char *argv[] = {"fuzzel", "--config", fcfg, NULL};
+                    spawn_argv(argv);
+                } else {
+                    char *argv[] = {"fuzzel", NULL};
+                    spawn_argv(argv);
+                }
+            } else if (b->act == ACT_TASK) {
+                close_popup(st);
+                hide_tooltip(st);
+                char msg[64];
+                snprintf(msg, sizeof(msg), "activate %d\n", b->param);
+                ipc_send(st, msg);
             } else if (b->act == ACT_WS) {
                 close_popup(st);
                 char msg[96];
@@ -3192,6 +3621,67 @@ static void handle_ipc_line(struct bar_state *st, char *line) {
                 }
             }
         }
+    } else if (strncmp(line, "TASKSTART ", 10) == 0) {
+        const char *oname = line + 10;
+        for (int i = 0; i < st->n_outputs; i++) {
+            struct bar_output *bo = st->outputs[i];
+            if (bo->out_name[0] && strcmp(bo->out_name, oname) == 0) {
+                bo->n_pending_tasks = 0;
+                bo->in_tasks = true;
+            }
+        }
+    } else if (strncmp(line, "TASK ", 5) == 0) {
+        char *p = line + 5;
+        char *t1 = strchr(p, '\t');
+        if (!t1) return;
+        *t1++ = '\0';
+        char *t2 = strchr(t1, '\t');
+        if (!t2) return;
+        *t2++ = '\0';
+        char *t3 = strchr(t2, '\t');
+        if (!t3) return;
+        *t3++ = '\0';
+        char *t4 = strchr(t3, '\t');
+        if (!t4) return;
+        *t4++ = '\0';
+        char *t5 = strchr(t4, '\t');
+        if (!t5) return;
+        *t5++ = '\0';
+        int idx = (int)strtol(t1, NULL, 10);
+        int foc = (int)strtol(t2, NULL, 10);
+        int minf = (int)strtol(t3, NULL, 10);
+        for (int i = 0; i < st->n_outputs; i++) {
+            struct bar_output *bo = st->outputs[i];
+            if (bo->out_name[0] && strcmp(bo->out_name, p) == 0 && bo->in_tasks && bo->n_pending_tasks < MAX_TASKS) {
+                struct task_item *tk = &bo->pending_tasks[bo->n_pending_tasks++];
+                tk->idx = idx;
+                tk->focused = (foc != 0);
+                tk->minimized = (minf != 0);
+                snprintf(tk->app, sizeof(tk->app), "%s", t4);
+                snprintf(tk->title, sizeof(tk->title), "%s", t5);
+            }
+        }
+    } else if (strncmp(line, "TASKEND ", 8) == 0) {
+        const char *oname = line + 8;
+        for (int i = 0; i < st->n_outputs; i++) {
+            struct bar_output *bo = st->outputs[i];
+            if (bo->out_name[0] && strcmp(bo->out_name, oname) == 0 && bo->in_tasks) {
+                bo->n_tasks = bo->n_pending_tasks;
+                if (bo->n_tasks > 0) {
+                    memcpy(bo->tasks, bo->pending_tasks, (size_t)bo->n_tasks * sizeof(struct task_item));
+                }
+                bo->in_tasks = false;
+                if (st->tip_output == bo && st->tip_layer && st->tip_is_task) {
+                    bool still_exists = false;
+                    for (int ti = 0; ti < bo->n_tasks; ti++) {
+                        const char *cand = bo->tasks[ti].title[0] ? bo->tasks[ti].title : bo->tasks[ti].app;
+                        if (strcmp(cand, st->hover_tooltip) == 0) { still_exists = true; break; }
+                    }
+                    if (!still_exists) hide_tooltip(st);
+                }
+                bo->need_redraw = true;
+            }
+        }
     } else if (strncmp(line, "WINCNT ", 7) == 0) {
         char oname[64] = {0};
         int cnt = 0;
@@ -3543,6 +4033,7 @@ int main(void) {
     }
 
     for (int i = 0; i < CMD_COUNT; i++) async_cmd_cancel(&st.cmds[i]);
+    hide_tooltip(&st);
     close_popup(&st);
     while (st.n_outputs > 0) destroy_bar_output(st.outputs[st.n_outputs - 1]);
     cruor_sni_destroy(st.sni);

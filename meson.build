@@ -1,5 +1,5 @@
 project('cruor-wm', 'c',
-  version: '0.7.9',
+  version: '0.8.0',
   license: 'MIT',
   default_options: [
     'c_std=c99',

@@ -5,6 +5,7 @@ SYS_THEME_DIR="${CRUOR_SYS_THEME_DIR:-/usr/share/cruor-wm/themes}"
 CFG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 USER_THEME_DIR="$CFG_HOME/cruor-wm/themes"
 WM_CFG="$CFG_HOME/cruor-wm"
+GEN_CFG="$WM_CFG/generated"
 FOOT_CFG="$CFG_HOME/foot"
 FUZZEL_CFG="$CFG_HOME/fuzzel"
 FASTFETCH_CFG="$CFG_HOME/fastfetch"
@@ -432,6 +433,14 @@ EOF
 apply_theme() {
     name="$1"
     apply_sys="${2:-0}"
+    apply_global="${3:-0}"
+    if [ "$apply_sys" -eq 1 ]; then
+        apply_global=1
+    elif [ "$apply_global" -eq 0 ] && [ -f "$WM_CFG/cruorwm.conf" ]; then
+        if grep -Eiq '^[[:space:]]*theme_global[[:space:]]*=[[:space:]]*(true|yes|on|1)[[:space:]]*$' "$WM_CFG/cruorwm.conf"; then
+            apply_global=1
+        fi
+    fi
     src="$(find_theme_file "$name" || true)"
     if [ -z "$src" ]; then
         echo "Unknown theme: $name" >&2
@@ -461,8 +470,11 @@ apply_theme() {
         esac
     done < "$src"
 
-    mkdir -p "$WM_CFG" "$FOOT_CFG" "$FUZZEL_CFG" "$FASTFETCH_CFG" "$LABWC_CFG" \
-             "$MAKO_CFG" "$SWAYLOCK_CFG" "$BTOP_CFG" "$GTK3_CFG" "$GTK4_CFG"
+    mkdir -p "$WM_CFG" "$GEN_CFG"
+    if [ "$apply_global" -eq 1 ]; then
+        mkdir -p "$FOOT_CFG" "$FUZZEL_CFG" "$FASTFETCH_CFG" "$LABWC_CFG" \
+                 "$MAKO_CFG" "$SWAYLOCK_CFG" "$BTOP_CFG" "$GTK3_CFG" "$GTK4_CFG"
+    fi
     cp -f "$src" "$WM_CFG/theme.conf"
     printf '%s\n' "$name" > "$WM_CFG/current"
 
@@ -566,35 +578,48 @@ PY
         ff_rgb="255;255;255"
     fi
 
-    if [ ! -f "$FOOT_CFG/foot.ini" ]; then
-        cat > "$FOOT_CFG/foot.ini" <<EOF
+    write_generated_app_cfgs() {
+        g_foot="$1"
+        g_fuzzel="$2"
+        g_mako="$3"
+        g_swaylock="$4"
+
+        if [ ! -f "$g_foot" ]; then
+            if [ "$g_foot" != "$FOOT_CFG/foot.ini" ] && [ -f "$FOOT_CFG/foot.ini" ]; then
+                cp -f "$FOOT_CFG/foot.ini" "$g_foot"
+            else
+                cat > "$g_foot" <<EOF
 [main]
 font=DejaVu Sans Mono:size=10.5
 pad=10x10
 EOF
-    fi
-    upsert_ini_keys "$FOOT_CFG/foot.ini" "colors-dark" \
-        "background=$(hex_no_hash "$bg")" \
-        "foreground=$(hex_no_hash "$fg")" \
-        "regular0=$(hex_no_hash "$bar_bg")" \
-        "regular1=$(hex_no_hash "$c1")" \
-        "regular2=$(hex_no_hash "$c2")" \
-        "regular3=$(hex_no_hash "$c3")" \
-        "regular4=$(hex_no_hash "$c4")" \
-        "regular5=$(hex_no_hash "$c5")" \
-        "regular6=$(hex_no_hash "$c6")" \
-        "regular7=$(hex_no_hash "$fg")" \
-        "bright0=$(hex_no_hash "$fg_dim")" \
-        "bright1=$(hex_no_hash "$b1")" \
-        "bright2=$(hex_no_hash "$b2")" \
-        "bright3=$(hex_no_hash "$b3")" \
-        "bright4=$(hex_no_hash "$b4")" \
-        "bright5=$(hex_no_hash "$b5")" \
-        "bright6=$(hex_no_hash "$b6")" \
-        "bright7=$(hex_no_hash "$fg")"
+            fi
+        fi
+        upsert_ini_keys "$g_foot" "colors-dark" \
+            "background=$(hex_no_hash "$bg")" \
+            "foreground=$(hex_no_hash "$fg")" \
+            "regular0=$(hex_no_hash "$bar_bg")" \
+            "regular1=$(hex_no_hash "$c1")" \
+            "regular2=$(hex_no_hash "$c2")" \
+            "regular3=$(hex_no_hash "$c3")" \
+            "regular4=$(hex_no_hash "$c4")" \
+            "regular5=$(hex_no_hash "$c5")" \
+            "regular6=$(hex_no_hash "$c6")" \
+            "regular7=$(hex_no_hash "$fg")" \
+            "bright0=$(hex_no_hash "$fg_dim")" \
+            "bright1=$(hex_no_hash "$b1")" \
+            "bright2=$(hex_no_hash "$b2")" \
+            "bright3=$(hex_no_hash "$b3")" \
+            "bright4=$(hex_no_hash "$b4")" \
+            "bright5=$(hex_no_hash "$b5")" \
+            "bright6=$(hex_no_hash "$b6")" \
+            "bright7=$(hex_no_hash "$fg")"
 
-    if [ ! -f "$FUZZEL_CFG/fuzzel.ini" ]; then
-        cat > "$FUZZEL_CFG/fuzzel.ini" <<EOF
+        if [ ! -f "$g_fuzzel" ]; then
+            if [ "$g_fuzzel" != "$FUZZEL_CFG/fuzzel.ini" ] && [ -f "$FUZZEL_CFG/fuzzel.ini" ]; then
+                cp -f "$FUZZEL_CFG/fuzzel.ini" "$g_fuzzel"
+            else
+                cat > "$g_fuzzel" <<EOF
 [main]
 font=DejaVu Sans Mono:size=10.5
 icon-theme=Adwaita
@@ -611,21 +636,25 @@ inner-pad=6
 width=2
 radius=0
 EOF
-    fi
-    upsert_ini_keys "$FUZZEL_CFG/fuzzel.ini" "colors" \
-        "background=$(hex_no_hash "$bar_bg")ff" \
-        "text=$(hex_to_rgba_no_hash "$fg" ff)" \
-        "prompt=$(hex_to_rgba_no_hash "$fz_prompt" ff)" \
-        "input=$(hex_to_rgba_no_hash "$fg" ff)" \
-        "placeholder=$(hex_to_rgba_no_hash "${fg_dim:-$fg}" ff)" \
-        "match=$(hex_to_rgba_no_hash "$fz_prompt" ff)" \
-        "selection=$(hex_no_hash "$fz_sel")ff" \
-        "selection-text=$(hex_to_rgba_no_hash "$fz_sel_fg" ff)" \
-        "selection-match=$(hex_to_rgba_no_hash "$fz_sel_match" ff)" \
-        "border=$(hex_no_hash "$border_active")ff"
+            fi
+        fi
+        upsert_ini_keys "$g_fuzzel" "colors" \
+            "background=$(hex_no_hash "$bar_bg")ff" \
+            "text=$(hex_to_rgba_no_hash "$fg" ff)" \
+            "prompt=$(hex_to_rgba_no_hash "$fz_prompt" ff)" \
+            "input=$(hex_to_rgba_no_hash "$fg" ff)" \
+            "placeholder=$(hex_to_rgba_no_hash "${fg_dim:-$fg}" ff)" \
+            "match=$(hex_to_rgba_no_hash "$fz_prompt" ff)" \
+            "selection=$(hex_no_hash "$fz_sel")ff" \
+            "selection-text=$(hex_to_rgba_no_hash "$fz_sel_fg" ff)" \
+            "selection-match=$(hex_to_rgba_no_hash "$fz_sel_match" ff)" \
+            "border=$(hex_no_hash "$border_active")ff"
 
-    if [ ! -f "$MAKO_CFG/config" ]; then
-        cat > "$MAKO_CFG/config" <<EOF
+        if [ ! -f "$g_mako" ]; then
+            if [ "$g_mako" != "$MAKO_CFG/config" ] && [ -f "$MAKO_CFG/config" ]; then
+                cp -f "$MAKO_CFG/config" "$g_mako"
+            else
+                cat > "$g_mako" <<EOF
 font=DejaVu Sans Mono 9.5
 border-size=2
 border-radius=0
@@ -636,49 +665,60 @@ padding=10
 [mode=do-not-disturb]
 invisible=1
 EOF
-    fi
-    upsert_ini_keys --prune-sec="mode=do-not-disturb" "$MAKO_CFG/config" "" \
-        "background-color=$(hex_to_mako "$bar_bg" ee)" \
-        "text-color=$(hex_to_mako "$fg")" \
-        "border-color=$(hex_to_mako "$border_active")"
+            fi
+        fi
+        upsert_ini_keys --prune-sec="mode=do-not-disturb" "$g_mako" "" \
+            "background-color=$(hex_to_mako "$bar_bg" ee)" \
+            "text-color=$(hex_to_mako "$fg")" \
+            "border-color=$(hex_to_mako "$border_active")"
 
-    if [ ! -f "$SWAYLOCK_CFG/config" ]; then
-        cat > "$SWAYLOCK_CFG/config" <<EOF
+        if [ ! -f "$g_swaylock" ]; then
+            if [ "$g_swaylock" != "$SWAYLOCK_CFG/config" ] && [ -f "$SWAYLOCK_CFG/config" ]; then
+                cp -f "$SWAYLOCK_CFG/config" "$g_swaylock"
+            else
+                cat > "$g_swaylock" <<EOF
 line-color=00000000
 indicator-radius=80
 indicator-thickness=6
 indicator-idle-visible
 show-failed-attempts
 EOF
-    fi
-    if ! grep -Eq '^indicator-idle-visible([[:space:]]|$)' "$SWAYLOCK_CFG/config"; then
-        printf 'indicator-idle-visible\n' >> "$SWAYLOCK_CFG/config"
-    fi
-    sed -i '/^hide-keyboard-layout[[:space:]]*$/d' "$SWAYLOCK_CFG/config"
-    upsert_ini_keys "$SWAYLOCK_CFG/config" "" \
-        "color=$(hex_no_hash "$bg")" \
-        "inside-color=$(hex_to_rgba_no_hash "$bar_bg" ff)" \
-        "inside-ver-color=$(hex_to_rgba_no_hash "$surface" ff)" \
-        "inside-wrong-color=$(hex_to_rgba_no_hash "$bar_bg" ff)" \
-        "inside-clear-color=$(hex_to_rgba_no_hash "$surface" ff)" \
-        "ring-color=$(hex_to_rgba_no_hash "$border_active" ff)" \
-        "ring-ver-color=$(hex_to_rgba_no_hash "$c4" ff)" \
-        "ring-wrong-color=$(hex_to_rgba_no_hash "$c1" ff)" \
-        "ring-clear-color=$(hex_to_rgba_no_hash "$c3" ff)" \
-        "key-hl-color=$(hex_to_rgba_no_hash "$accent" ff)" \
-        "bs-hl-color=$(hex_to_rgba_no_hash "$c3" ff)" \
-        "caps-lock-key-hl-color=$(hex_to_rgba_no_hash "$c3" ff)" \
-        "caps-lock-bs-hl-color=$(hex_to_rgba_no_hash "$c1" ff)" \
-        "text-color=$(hex_to_rgba_no_hash "$fg" ff)" \
-        "text-ver-color=$(hex_to_rgba_no_hash "$fg" ff)" \
-        "text-wrong-color=$(hex_to_rgba_no_hash "$b1" ff)" \
-        "text-clear-color=$(hex_to_rgba_no_hash "$fg" ff)" \
-        "separator-color=$(hex_to_rgba_no_hash "$surface" ff)" \
-        "layout-bg-color=$(hex_to_rgba_no_hash "$bar_bg" cc)" \
-        "layout-border-color=$(hex_to_rgba_no_hash "$border_active" aa)" \
-        "layout-text-color=$(hex_to_rgba_no_hash "$fg" ff)"
+            fi
+        fi
+        if ! grep -Eq '^indicator-idle-visible([[:space:]]|$)' "$g_swaylock"; then
+            printf 'indicator-idle-visible\n' >> "$g_swaylock"
+        fi
+        sed -i '/^hide-keyboard-layout[[:space:]]*$/d' "$g_swaylock"
+        upsert_ini_keys "$g_swaylock" "" \
+            "color=$(hex_no_hash "$bg")" \
+            "inside-color=$(hex_to_rgba_no_hash "$bar_bg" ff)" \
+            "inside-ver-color=$(hex_to_rgba_no_hash "$surface" ff)" \
+            "inside-wrong-color=$(hex_to_rgba_no_hash "$bar_bg" ff)" \
+            "inside-clear-color=$(hex_to_rgba_no_hash "$surface" ff)" \
+            "ring-color=$(hex_to_rgba_no_hash "$border_active" ff)" \
+            "ring-ver-color=$(hex_to_rgba_no_hash "$c4" ff)" \
+            "ring-wrong-color=$(hex_to_rgba_no_hash "$c1" ff)" \
+            "ring-clear-color=$(hex_to_rgba_no_hash "$c3" ff)" \
+            "key-hl-color=$(hex_to_rgba_no_hash "$accent" ff)" \
+            "bs-hl-color=$(hex_to_rgba_no_hash "$c3" ff)" \
+            "caps-lock-key-hl-color=$(hex_to_rgba_no_hash "$c3" ff)" \
+            "caps-lock-bs-hl-color=$(hex_to_rgba_no_hash "$c1" ff)" \
+            "text-color=$(hex_to_rgba_no_hash "$fg" ff)" \
+            "text-ver-color=$(hex_to_rgba_no_hash "$fg" ff)" \
+            "text-wrong-color=$(hex_to_rgba_no_hash "$b1" ff)" \
+            "text-clear-color=$(hex_to_rgba_no_hash "$fg" ff)" \
+            "separator-color=$(hex_to_rgba_no_hash "$surface" ff)" \
+            "layout-bg-color=$(hex_to_rgba_no_hash "$bar_bg" cc)" \
+            "layout-border-color=$(hex_to_rgba_no_hash "$border_active" aa)" \
+            "layout-text-color=$(hex_to_rgba_no_hash "$fg" ff)"
+    }
 
-    cat > "$BTOP_CFG/cruor.theme" <<EOF
+    write_generated_app_cfgs "$GEN_CFG/foot.ini" "$GEN_CFG/fuzzel.ini" "$GEN_CFG/mako.conf" "$GEN_CFG/swaylock.conf"
+
+    if [ "$apply_global" -eq 1 ]; then
+        write_generated_app_cfgs "$FOOT_CFG/foot.ini" "$FUZZEL_CFG/fuzzel.ini" "$MAKO_CFG/config" "$SWAYLOCK_CFG/config"
+
+        cat > "$BTOP_CFG/cruor.theme" <<EOF
 theme[main_bg]="${bg}"
 theme[main_fg]="${fg}"
 theme[title]="${accent}"
@@ -694,10 +734,11 @@ theme[proc_box]="${border_inactive}"
 theme[div_line]="${border_inactive}"
 EOF
 
-    write_gtk_css "$GTK3_CFG"
-    write_gtk_css "$GTK4_CFG"
-    write_qt_scheme "$QT5_CFG"
-    write_qt_scheme "$QT6_CFG"
+        write_gtk_css "$GTK3_CFG"
+        write_gtk_css "$GTK4_CFG"
+        write_qt_scheme "$QT5_CFG"
+        write_qt_scheme "$QT6_CFG"
+    fi
 
     cat > "$WM_CFG/tty-palette.sh" <<EOF
 if [ "\${TERM:-}" = "linux" ]; then
@@ -722,6 +763,7 @@ EOF
         fi
     fi
 
+    if [ "$apply_global" -eq 1 ]; then
     ff_color="38;2;${ff_rgb}"
     if [ ! -f "$FASTFETCH_CFG/config.jsonc" ]; then
         cat > "$FASTFETCH_CFG/config.jsonc" <<EOF
@@ -836,6 +878,7 @@ osd.border.color: $border_active
 osd.label.text.color: $fg
 EOF
     [ -f "$LABWC_CFG/themerc" ] || cp -f "$LABWC_CFG/themerc-override" "$LABWC_CFG/themerc"
+    fi
 
     if [ "$apply_sys" -eq 0 ]; then
         if command -v python3 >/dev/null 2>&1; then
@@ -931,17 +974,19 @@ PY
         if pgrep -x mako >/dev/null 2>&1 && command -v makoctl >/dev/null 2>&1; then
             makoctl reload >/dev/null 2>&1 || true
         fi
-        if pgrep -x labwc >/dev/null 2>&1; then
-            labwc --reconfigure 2>/dev/null || true
-        fi
-        if pgrep -x btop >/dev/null 2>&1; then
-            pkill -USR2 -x btop 2>/dev/null || true
-        fi
-        if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v gsettings >/dev/null 2>&1; then
-            if [ "${is_light:-0}" -eq 1 ]; then
-                gsettings set org.gnome.desktop.interface color-scheme 'default' >/dev/null 2>&1 || true
-            else
-                gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' >/dev/null 2>&1 || true
+        if [ "$apply_global" -eq 1 ]; then
+            if pgrep -x labwc >/dev/null 2>&1; then
+                labwc --reconfigure 2>/dev/null || true
+            fi
+            if pgrep -x btop >/dev/null 2>&1; then
+                pkill -USR2 -x btop 2>/dev/null || true
+            fi
+            if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v gsettings >/dev/null 2>&1; then
+                if [ "${is_light:-0}" -eq 1 ]; then
+                    gsettings set org.gnome.desktop.interface color-scheme 'default' >/dev/null 2>&1 || true
+                else
+                    gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' >/dev/null 2>&1 || true
+                fi
             fi
         fi
     fi
@@ -1098,12 +1143,20 @@ case "$cmd" in
         done
         IFS="$old_ifs"
         [ -z "$next" ] && next="$first"
-        apply_theme "$next"
+        glob=0
+        [ "${2:-}" = "--global" ] && glob=1
+        apply_theme "$next" 0 "$glob"
         ;;
     menu|--menu)
         if command -v fuzzel >/dev/null 2>&1; then
-            choice="$(list_themes | fuzzel --dmenu --prompt='theme > ' || true)"
-            [ -n "$choice" ] && apply_theme "$choice"
+            glob=0
+            [ "${2:-}" = "--global" ] && glob=1
+            if [ -r "$GEN_CFG/fuzzel.ini" ]; then
+                choice="$(list_themes | fuzzel --config "$GEN_CFG/fuzzel.ini" --dmenu --prompt='theme > ' || true)"
+            else
+                choice="$(list_themes | fuzzel --dmenu --prompt='theme > ' || true)"
+            fi
+            [ -n "$choice" ] && apply_theme "$choice" 0 "$glob"
         fi
         ;;
     import-base16)
@@ -1115,17 +1168,25 @@ case "$cmd" in
         new_theme "$2"
         ;;
     set)
-        [ -n "${2:-}" ] || { echo "Usage: cruor-theme set <name> [--system]" >&2; exit 1; }
-        if [ "${3:-}" = "--system" ]; then
-            apply_theme "$2" 1
-        else
-            apply_theme "$2" 0
-        fi
+        [ -n "${2:-}" ] || { echo "Usage: cruor-theme set <name> [--system] [--global]" >&2; exit 1; }
+        tname="$2"
+        shift 2
+        sys_f=0
+        glob_f=0
+        for arg in "$@"; do
+            case "$arg" in
+                --system) sys_f=1; glob_f=1 ;;
+                --global) glob_f=1 ;;
+            esac
+        done
+        apply_theme "$tname" "$sys_f" "$glob_f"
         ;;
     ""|--help|-h)
-        echo "Usage: cruor-theme <list|current|next|menu|set <name> [--system]|new <name>|import-base16 <file>|<name>>"
+        echo "Usage: cruor-theme <list|current|next [--global]|menu [--global]|set <name> [--system] [--global]|new <name>|import-base16 <file>|<name> [--global]>"
         ;;
     *)
-        apply_theme "$cmd"
+        glob=0
+        [ "${2:-}" = "--global" ] && glob=1
+        apply_theme "$cmd" 0 "$glob"
         ;;
 esac

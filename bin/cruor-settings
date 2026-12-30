@@ -11,7 +11,26 @@ import tempfile
 from pathlib import Path
 
 WM_CONF = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "cruor-wm" / "cruorwm.conf"
+GEN_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "cruor-wm" / "generated"
 DEFAULT_MODULES = ["tray", "bat", "temp", "cpu", "ram", "clock"]
+
+
+def _fuzzel_cmd() -> list[str]:
+    cfg = GEN_DIR / "fuzzel.ini"
+    if cfg.is_file():
+        return ["fuzzel", "--config", str(cfg)]
+    return ["fuzzel"]
+
+
+def _foot_cmd() -> list[str]:
+    term = shutil.which("foot") or shutil.which("st") or shutil.which("alacritty")
+    if not term:
+        return []
+    if Path(term).name == "foot":
+        cfg = GEN_DIR / "foot.ini"
+        if cfg.is_file():
+            return [term, "-c", str(cfg)]
+    return [term]
 ALL_MODULES = [
     ("tray", "System tray"),
     ("net", "Network (ETH/Wi-Fi)"),
@@ -123,7 +142,7 @@ def _notify(title: str, msg: str) -> None:
         subprocess.run(["notify-send", title, msg], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     elif shutil.which("fuzzel"):
         subprocess.run(
-            ["fuzzel", "--dmenu", "--lines", "2", "--width", "54", "-p", f"{title}> "],
+            [*_fuzzel_cmd(), "--dmenu", "--lines", "2", "--width", "54", "-p", f"{title}> "],
             input=f"{msg}\nOK\n",
             text=True,
             stdout=subprocess.DEVNULL,
@@ -140,7 +159,7 @@ def _pick(prompt: str, items: list[str], *, select: str = "", width: int = 44, l
     if not shutil.which("fuzzel"):
         print("cruor-settings: fuzzel is required", file=sys.stderr)
         return None
-    cmd = ["fuzzel", "--dmenu", "--lines", str(min(lines, max(1, len(items)))), "--width", str(width), "-p", f"{prompt}> "]
+    cmd = [*_fuzzel_cmd(), "--dmenu", "--lines", str(min(lines, max(1, len(items)))), "--width", str(width), "-p", f"{prompt}> "]
     if select and select in items:
         cmd.extend(["--select", select])
     res = subprocess.run(cmd, input="\n".join(items) + "\n", text=True, capture_output=True, check=False)
@@ -335,17 +354,19 @@ def _menu_input_behavior() -> None:
         cur_rd = _get_conf_val("repeat_delay") or "450"
         cur_ko = _get_conf_val("kb_options") or ""
         cur_xc = _get_conf_val("xcursor_size") or "24"
+        cur_tg = (_get_conf_val("theme_global") or "false").lower() in ("true", "yes", "on", "1")
         items = [
             f"natural_scroll      : {'on' if cur_ns else 'off'}",
             f"tap_to_click        : {'on' if cur_tc else 'off'}",
             f"focus_follows_mouse : {'on' if cur_ffm else 'off'}",
             f"swallow             : {'on' if cur_sw else 'off'}",
+            f"theme_global        : {'global' if cur_tg else 'isolated'}",
             f"repeat_rate         : {cur_rr}",
             f"repeat_delay        : {cur_rd}",
             f"kb_options          : {cur_ko or '(none)'}",
             f"xcursor_size        : {cur_xc}",
         ]
-        sel = _pick("Input & Behavior", items, width=52, lines=10)
+        sel = _pick("Input & Behavior", items, width=52, lines=11)
         if not sel:
             return
         key = sel.split(":", 1)[0].strip()
@@ -357,6 +378,16 @@ def _menu_input_behavior() -> None:
             _set_conf_kv("focus_follows_mouse", "false" if cur_ffm else "true")
         elif key == "swallow":
             _set_conf_kv("swallow", "false" if cur_sw else "true")
+        elif key == "theme_global":
+            new_tg = not cur_tg
+            _set_conf_kv("theme_global", "true" if new_tg else "false", reload_wm=False)
+            if shutil.which("cruor-theme"):
+                cur_res = subprocess.run(["cruor-theme", "current"], capture_output=True, text=True, check=False)
+                cur_th = cur_res.stdout.strip() if cur_res.returncode == 0 and cur_res.stdout.strip() else "dark-wine"
+                tcmd = ["cruor-theme", "set", cur_th]
+                if new_tg:
+                    tcmd.append("--global")
+                subprocess.run(tcmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif key == "repeat_rate":
             val = _pick("Repeat Rate", ["20", "25", "30", "40", "50", "60"], select=cur_rr, lines=6)
             if val:
@@ -395,9 +426,9 @@ def _edit_config() -> None:
     if not editor:
         _notify("Edit Config", "No editor found (nvim/vim/nano/vi)")
         return
-    term = shutil.which("foot") or shutil.which("st") or shutil.which("alacritty")
+    term = _foot_cmd()
     if term:
-        subprocess.Popen([term, "-e", "sh", "-c", '"$1" "$2" && (command -v cruorctl >/dev/null 2>&1 && cruorctl reload || true)', "_", editor, str(WM_CONF)])
+        subprocess.Popen([*term, "-e", "sh", "-c", '"$1" "$2" && (command -v cruorctl >/dev/null 2>&1 && cruorctl reload || true)', "_", editor, str(WM_CONF)])
     else:
         _notify("Edit Config", f"Edit {WM_CONF} in terminal")
 

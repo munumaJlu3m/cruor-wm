@@ -1767,9 +1767,104 @@ static void destroy_foreign_toplevel(struct cruor_view *v) {
     v->foreign = NULL;
 }
 
+static void format_sanitized_field(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    dst[0] = '\0';
+    if (!src) return;
+    size_t si = 0;
+    for (size_t i = 0; src[i] && si + 1 < cap; i++) {
+        unsigned char c = (unsigned char)src[i];
+        dst[si++] = (c < 0x20) ? ' ' : (char)c;
+    }
+    while (si > 0 && si + 1 >= cap && ((unsigned char)dst[si - 1] & 0xc0) == 0x80) {
+        si--;
+    }
+    if (si > 0 && si + 1 >= cap && ((unsigned char)dst[si - 1] & 0x80) != 0) {
+        unsigned char lead = (unsigned char)dst[si - 1];
+        if ((lead & 0xe0) == 0xc0 || (lead & 0xf0) == 0xe0 || (lead & 0xf8) == 0xf0) {
+            si--;
+        }
+    }
+    dst[si] = '\0';
+}
+
+static bool has_flag_before_sep(const char *s, const char *f1, const char *f2) {
+    if (!s) return false;
+    while (*s) {
+        if (*s == ';' || *s == '|' || *s == '&') break;
+        while (*s == ' ' || *s == '\t') s++;
+        if (!*s || *s == ';' || *s == '|' || *s == '&') break;
+        const char *tok = s;
+        while (*s && *s != ' ' && *s != '\t' && *s != ';' && *s != '|' && *s != '&') s++;
+        size_t len = (size_t)(s - tok);
+        if (f1) {
+            size_t l1 = strlen(f1);
+            if (len == l1 && strncmp(tok, f1, l1) == 0) return true;
+            if (len > l1 && tok[l1] == '=' && strncmp(tok, f1, l1) == 0) return true;
+        }
+        if (f2) {
+            size_t l2 = strlen(f2);
+            if (len == l2 && strncmp(tok, f2, l2) == 0) return true;
+            if (len > l2 && tok[l2] == '=' && strncmp(tok, f2, l2) == 0) return true;
+        }
+    }
+    return false;
+}
+
+static void maybe_rewrite_generated_cfg(const char *cmd, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!cmd) return;
+    while (*cmd == ' ' || *cmd == '\t') cmd++;
+    const char *exe = NULL;
+    const char *flag = NULL;
+    const char *fname = NULL;
+    const char *alt1 = NULL;
+    const char *alt2 = NULL;
+    if (strncmp(cmd, "foot", 4) == 0 && (cmd[4] == '\0' || cmd[4] == ' ' || cmd[4] == '\t')) {
+        exe = "foot"; flag = "-c"; fname = "foot.ini"; alt1 = "-c"; alt2 = "--config";
+    } else if (strncmp(cmd, "fuzzel", 6) == 0 && (cmd[6] == '\0' || cmd[6] == ' ' || cmd[6] == '\t')) {
+        exe = "fuzzel"; flag = "--config"; fname = "fuzzel.ini"; alt1 = "--config"; alt2 = NULL;
+    } else if (strncmp(cmd, "swaylock", 8) == 0 && (cmd[8] == '\0' || cmd[8] == ' ' || cmd[8] == '\t')) {
+        exe = "swaylock"; flag = "-C"; fname = "swaylock.conf"; alt1 = "-C"; alt2 = "--config";
+    }
+    if (exe) {
+        size_t exelen = strlen(exe);
+        const char *rest = cmd + exelen;
+        if (!has_flag_before_sep(rest, alt1, alt2)) {
+            const char *xdg = getenv("XDG_CONFIG_HOME");
+            const char *home = getenv("HOME");
+            char gpath[512] = {0};
+            if (xdg && *xdg) {
+                snprintf(gpath, sizeof(gpath), "%s/cruor-wm/generated/%s", xdg, fname);
+            } else if (home && *home) {
+                snprintf(gpath, sizeof(gpath), "%s/.config/cruor-wm/generated/%s", home, fname);
+            }
+            if (gpath[0] && access(gpath, R_OK) == 0) {
+                char esc[768];
+                size_t ei = 0;
+                for (size_t i = 0; gpath[i] && ei + 5 < sizeof(esc); i++) {
+                    if (gpath[i] == '\'') {
+                        memcpy(esc + ei, "'\\''", 4);
+                        ei += 4;
+                    } else {
+                        esc[ei++] = gpath[i];
+                    }
+                }
+                esc[ei] = '\0';
+                int n = snprintf(out, cap, "%s %s '%s'%s", exe, flag, esc, rest);
+                if (n > 0 && (size_t)n < cap) return;
+            }
+        }
+    }
+    snprintf(out, cap, "%s", cmd);
+}
+
 static void spawn_cmd(struct cruor_server *server, const char *cmd) {
     (void)server;
     if (!cmd || !*cmd) return;
+    char rewritten[2048];
+    maybe_rewrite_generated_cfg(cmd, rewritten, sizeof(rewritten));
     pid_t pid = fork();
     if (pid == 0) {
         setsid();
@@ -1782,7 +1877,7 @@ static void spawn_cmd(struct cruor_server *server, const char *cmd) {
             signal(SIGTERM, SIG_DFL);
             signal(SIGINT, SIG_DFL);
             signal(SIGPIPE, SIG_DFL);
-            execl("/bin/sh", "/bin/sh", "-c", cmd, (void *)NULL);
+            execl("/bin/sh", "/bin/sh", "-c", rewritten, (void *)NULL);
             _exit(127);
         }
         _exit(0);
@@ -2249,6 +2344,66 @@ static void format_outstate_line(struct cruor_output *out, char *buf, size_t cap
              cur_ws + 1, occ, urg, mode, ws_mode_name(wm), sanitized);
 }
 
+static void format_task_line(struct cruor_server *server, struct cruor_view *v,
+                             int idx, const char *ntok, char *buf, size_t cap) {
+    int foc = (v == server->focused_view && !v->minimized) ? 1 : 0;
+    int minf = v->minimized ? 1 : 0;
+    const char *raw_app = view_app_id(v);
+    const char *raw_title = view_title(v);
+    char disp[160] = {0};
+    if (is_steam_game_id(raw_app)) {
+        view_display_name(v, disp, sizeof(disp));
+        raw_app = disp[0] ? disp : raw_app;
+    }
+    if (!raw_app || !*raw_app) raw_app = raw_title;
+    if (!raw_title || !*raw_title) raw_title = raw_app;
+    char app_s[64];
+    char title_s[192];
+    format_sanitized_field(raw_app, app_s, sizeof(app_s));
+    format_sanitized_field(raw_title, title_s, sizeof(title_s));
+    snprintf(buf, cap, "TASK %s\t%d\t%d\t%d\t%s\t%s\n",
+             ntok[0] ? ntok : "default", idx, foc, minf, app_s, title_s);
+}
+
+static void emit_output_tasks_broadcast(struct cruor_server *server, struct cruor_output *out, const char *ntok) {
+    char tbuf[384];
+    snprintf(tbuf, sizeof(tbuf), "TASKSTART %s\n", ntok[0] ? ntok : "default");
+    broadcast_ipc_raw(server, tbuf);
+    int idx = 0;
+    struct cruor_view *tv;
+    wl_list_for_each(tv, &server->views, link) {
+        if (!tv->mapped || tv->override_redirect) continue;
+        if (tv->output == out && tv->workspace == out->current_ws && !tv->swallowed_by) {
+            format_task_line(server, tv, idx, ntok, tbuf, sizeof(tbuf));
+            broadcast_ipc_raw(server, tbuf);
+        }
+        idx++;
+    }
+    snprintf(tbuf, sizeof(tbuf), "TASKEND %s\n", ntok[0] ? ntok : "default");
+    broadcast_ipc_raw(server, tbuf);
+}
+
+static bool emit_output_tasks_slot(struct cruor_server *server, int slot, struct cruor_output *out, const char *ntok) {
+    char tbuf[384];
+    snprintf(tbuf, sizeof(tbuf), "TASKSTART %s\n", ntok[0] ? ntok : "default");
+    send_ipc_slot(server, slot, tbuf);
+    if (server->ipc_clients[slot] < 0) return false;
+    int idx = 0;
+    struct cruor_view *tv;
+    wl_list_for_each(tv, &server->views, link) {
+        if (!tv->mapped || tv->override_redirect) continue;
+        if (tv->output == out && tv->workspace == out->current_ws && !tv->swallowed_by) {
+            format_task_line(server, tv, idx, ntok, tbuf, sizeof(tbuf));
+            send_ipc_slot(server, slot, tbuf);
+            if (server->ipc_clients[slot] < 0) return false;
+        }
+        idx++;
+    }
+    snprintf(tbuf, sizeof(tbuf), "TASKEND %s\n", ntok[0] ? ntok : "default");
+    send_ipc_slot(server, slot, tbuf);
+    return server->ipc_clients[slot] >= 0;
+}
+
 static void broadcast_ipc(struct cruor_server *server) {
     char buf[384];
     format_state_line(server, buf, sizeof(buf));
@@ -2275,6 +2430,7 @@ static void broadcast_ipc(struct cruor_server *server) {
         broadcast_ipc_raw(server, mbuf);
         snprintf(mbuf, sizeof(mbuf), "WINCNT %s %d\n", ntok[0] ? ntok : "default", vis_cnt);
         broadcast_ipc_raw(server, mbuf);
+        emit_output_tasks_broadcast(server, out, ntok);
     }
 }
 
@@ -5227,18 +5383,28 @@ static void xdg_toplevel_req_fs(struct wl_listener *listener, void *data) {
     set_view_fullscreen(v, v->xdg->requested.fullscreen);
 }
 
+static void maybe_broadcast_view_meta(struct cruor_view *v) {
+    if (!v || !v->server) return;
+    if (v == v->server->focused_view ||
+        (v->mapped && !v->override_redirect && !v->swallowed_by &&
+         v->output && v->workspace == v->output->current_ws)) {
+        broadcast_ipc(v->server);
+    }
+}
+
 static void view_handle_set_meta(struct wl_listener *listener, void *data) {
     (void)data;
     struct cruor_view *v = wl_container_of(listener, v, set_title);
     view_sync_foreign(v);
     update_view_frame(v);
-    if (v == v->server->focused_view) broadcast_ipc(v->server);
+    maybe_broadcast_view_meta(v);
 }
 
 static void view_handle_set_app_id(struct wl_listener *listener, void *data) {
     (void)data;
     struct cruor_view *v = wl_container_of(listener, v, set_app_id);
     view_sync_foreign(v);
+    maybe_broadcast_view_meta(v);
 }
 
 static void server_new_xdg_toplevel(struct wl_listener *listener, void *data) {
@@ -5849,7 +6015,7 @@ static void xwl_handle_set_class(struct wl_listener *listener, void *data) {
     struct cruor_view *v = wl_container_of(listener, v, set_class);
     view_sync_foreign(v);
     update_view_frame(v);
-    if (v == v->server->focused_view) broadcast_ipc(v->server);
+    maybe_broadcast_view_meta(v);
 }
 
 static void xwl_handle_set_hints(struct wl_listener *listener, void *data) {
@@ -6411,6 +6577,42 @@ static void handle_ipc_cmd(struct cruor_server *server, int cfd, const char *lin
             }
         }
         send_ipc_line(server, cfd, restored ? "OK\n" : "ERROR no minimized window\n");
+    } else if (strncmp(line, "activate ", 9) == 0) {
+        const char *arg = line + 9;
+        while (*arg == ' ') arg++;
+        char *endp = NULL;
+        errno = 0;
+        long want = strtol(arg, &endp, 10);
+        if (endp == arg || *endp != '\0' || errno == ERANGE || want < 0) {
+            send_ipc_line(server, cfd, "ERROR invalid activate index\n");
+            return;
+        }
+        long idx = 0;
+        struct cruor_view *v, *target = NULL;
+        wl_list_for_each(v, &server->views, link) {
+            if (!v->mapped || v->override_redirect) continue;
+            if (idx == want) {
+                target = v;
+                break;
+            }
+            idx++;
+        }
+        if (!target) {
+            send_ipc_line(server, cfd, "ERROR invalid activate index\n");
+            return;
+        }
+        if (target->swallowed_by) target = target->swallowed_by;
+        if (target->output && target->output->current_ws != target->workspace) {
+            switch_workspace_on_output(target->output, target->workspace);
+        }
+        if (target->minimized) {
+            target->minimized = false;
+            sync_view_layer(target);
+            if (target->output) arrange_output_views(target->output);
+        }
+        focus_view(target);
+        broadcast_ipc(server);
+        send_ipc_line(server, cfd, "OK\n");
     } else if (strcmp(line, "move_output") == 0) {
         move_focused_to_next_output(server);
         send_ipc_line(server, cfd, "OK\n");
@@ -6616,6 +6818,7 @@ static int ipc_accept_event(int fd, uint32_t mask, void *data) {
                 snprintf(mbuf, sizeof(mbuf), "MIN %s %d\n", ntok[0] ? ntok : "default", min_cnt);
                 send_ipc_slot(server, i, mbuf);
                 if (server->ipc_clients[i] < 0) return 0;
+                if (!emit_output_tasks_slot(server, i, out, ntok)) return 0;
             }
             return 0;
         }
