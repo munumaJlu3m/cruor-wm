@@ -85,11 +85,14 @@ def _set_conf_kv(key: str, value: str, *, reload_wm: bool = True) -> None:
         subprocess.run(["cruorctl", "reload"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def _set_output_rule(output_name: str, mode_spec: str) -> None:
+def _set_output_rule(output_name: str, mode_spec: str, *, scale: str | None = None) -> None:
     _ensure_conf()
     lines = WM_CONF.read_text(encoding="utf-8", errors="ignore").splitlines() if WM_CONF.is_file() else []
     kept = []
-    preserved_tail: list[str] = []
+    preserved_mode = mode_spec
+    preserved_pos = "0x0"
+    preserved_scale = "1.0"
+    preserved_extra: list[str] = []
     for ln in lines:
         s = ln.strip()
         if not s.startswith("#") and "=" in s:
@@ -97,13 +100,21 @@ def _set_output_rule(output_name: str, mode_spec: str) -> None:
             if k.strip().lower() == "output":
                 parts = [p.strip() for p in v.split(",")]
                 if parts and parts[0] == output_name:
-                    preserved_tail = [p for p in parts[2:] if p]
+                    if not mode_spec and len(parts) >= 2:
+                        preserved_mode = parts[1]
+                    if len(parts) >= 3 and parts[2]:
+                        preserved_pos = parts[2]
+                    if len(parts) >= 4 and parts[3]:
+                        preserved_scale = parts[3]
+                    if len(parts) >= 5:
+                        preserved_extra = [p for p in parts[4:] if p]
                     continue
         kept.append(ln)
-    new_line = f"output = {output_name}, {mode_spec}"
-    if preserved_tail:
-        new_line += ", " + ", ".join(preserved_tail)
-    kept.append(new_line)
+    eff_scale = scale if scale is not None else preserved_scale
+    if not preserved_mode:
+        preserved_mode = "preferred"
+    parts_out = [output_name, preserved_mode, preserved_pos, eff_scale, *preserved_extra]
+    kept.append("output = " + ", ".join(parts_out))
     _atomic_write(WM_CONF, "\n".join(kept) + "\n")
 
 
@@ -235,6 +246,162 @@ def _pick_display_mode() -> None:
         _notify("Display Error", err[0] if err else f"wlr-randr exited {r.returncode}")
 
 
+def _pick_display_scale() -> None:
+    outs = _parse_wlr_randr()
+    if not outs:
+        _notify("Display Scale", "No outputs found")
+        return
+    if len(outs) == 1:
+        oname = outs[0][0]
+    else:
+        oname = _pick("Output", [o[0] for o in outs]) or ""
+        if not oname:
+            return
+    scales = ["1.0", "1.25", "1.5", "1.75", "2.0"]
+    sel = _pick(f"Scale ({oname})", scales, lines=5)
+    if not sel:
+        return
+    r = subprocess.run(["wlr-randr", "--output", oname, "--scale", sel], check=False, capture_output=True, text=True)
+    if r.returncode == 0:
+        _set_output_rule(oname, "", scale=sel)
+        if shutil.which("cruorctl"):
+            subprocess.run(["cruorctl", "reload"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        err = (r.stderr or r.stdout or "Failed to apply scale").strip().splitlines()
+        _notify("Display Error", err[0] if err else f"wlr-randr exited {r.returncode}")
+
+
+def _menu_layout_and_gaps() -> None:
+    while True:
+        cur_mode = _get_conf_val("default_mode") or "tile"
+        cur_gap = _get_conf_val("gap") or "8"
+        cur_bw = _get_conf_val("border_width") or "2"
+        cur_sg = (_get_conf_val("smart_gaps") or "false").lower() in ("true", "yes", "on", "1")
+        cur_sb = (_get_conf_val("smart_borders") or "false").lower() in ("true", "yes", "on", "1")
+        cur_bs = _get_conf_val("bar_size") or "0"
+        cur_mr = _get_conf_val("master_ratio") or "0.55"
+        cur_nm = _get_conf_val("nmaster") or "1"
+        items = [
+            f"default_mode   : {cur_mode}",
+            f"gap            : {cur_gap}",
+            f"border_width   : {cur_bw}",
+            f"smart_gaps     : {'on' if cur_sg else 'off'}",
+            f"smart_borders  : {'on' if cur_sb else 'off'}",
+            f"bar_size       : {cur_bs}",
+            f"master_ratio   : {cur_mr}",
+            f"nmaster        : {cur_nm}",
+        ]
+        sel = _pick("Layout & Gaps", items, width=40, lines=10)
+        if not sel:
+            return
+        key = sel.split(":", 1)[0].strip()
+        if key == "default_mode":
+            val = _pick("Default Mode", ["tile", "float"], select=cur_mode, lines=2)
+            if val:
+                _set_conf_kv("default_mode", val)
+        elif key == "gap":
+            val = _pick("Gap (px)", ["0", "4", "6", "8", "12", "16", "24"], select=cur_gap, lines=8)
+            if val:
+                _set_conf_kv("gap", val)
+        elif key == "border_width":
+            val = _pick("Border Width", ["0", "1", "2", "3", "4"], select=cur_bw, lines=5)
+            if val:
+                _set_conf_kv("border_width", val)
+        elif key == "smart_gaps":
+            _set_conf_kv("smart_gaps", "false" if cur_sg else "true")
+        elif key == "smart_borders":
+            _set_conf_kv("smart_borders", "false" if cur_sb else "true")
+        elif key == "bar_size":
+            val = _pick("Bar Size (0=auto)", ["0", "24", "28", "32", "40", "56", "68", "80"], select=cur_bs, lines=8)
+            if val:
+                _set_conf_kv("bar_size", val)
+        elif key == "master_ratio":
+            val = _pick("Master Ratio", ["0.40", "0.45", "0.50", "0.55", "0.60", "0.65", "0.70"], select=cur_mr, lines=7)
+            if val:
+                _set_conf_kv("master_ratio", val)
+        elif key == "nmaster":
+            val = _pick("Master Count", ["1", "2", "3", "4"], select=cur_nm, lines=4)
+            if val:
+                _set_conf_kv("nmaster", val)
+
+
+def _menu_input_behavior() -> None:
+    while True:
+        cur_ns = (_get_conf_val("natural_scroll") or "false").lower() in ("true", "yes", "on", "1")
+        cur_tc = (_get_conf_val("tap_to_click") or "true").lower() in ("true", "yes", "on", "1")
+        cur_ffm = (_get_conf_val("focus_follows_mouse") or "false").lower() in ("true", "yes", "on", "1")
+        cur_sw = (_get_conf_val("swallow") or "true").lower() in ("true", "yes", "on", "1")
+        cur_rr = _get_conf_val("repeat_rate") or "25"
+        cur_rd = _get_conf_val("repeat_delay") or "450"
+        cur_ko = _get_conf_val("kb_options") or ""
+        cur_xc = _get_conf_val("xcursor_size") or "24"
+        items = [
+            f"natural_scroll      : {'on' if cur_ns else 'off'}",
+            f"tap_to_click        : {'on' if cur_tc else 'off'}",
+            f"focus_follows_mouse : {'on' if cur_ffm else 'off'}",
+            f"swallow             : {'on' if cur_sw else 'off'}",
+            f"repeat_rate         : {cur_rr}",
+            f"repeat_delay        : {cur_rd}",
+            f"kb_options          : {cur_ko or '(none)'}",
+            f"xcursor_size        : {cur_xc}",
+        ]
+        sel = _pick("Input & Behavior", items, width=52, lines=10)
+        if not sel:
+            return
+        key = sel.split(":", 1)[0].strip()
+        if key == "natural_scroll":
+            _set_conf_kv("natural_scroll", "false" if cur_ns else "true")
+        elif key == "tap_to_click":
+            _set_conf_kv("tap_to_click", "false" if cur_tc else "true")
+        elif key == "focus_follows_mouse":
+            _set_conf_kv("focus_follows_mouse", "false" if cur_ffm else "true")
+        elif key == "swallow":
+            _set_conf_kv("swallow", "false" if cur_sw else "true")
+        elif key == "repeat_rate":
+            val = _pick("Repeat Rate", ["20", "25", "30", "40", "50", "60"], select=cur_rr, lines=6)
+            if val:
+                _set_conf_kv("repeat_rate", val)
+        elif key == "repeat_delay":
+            val = _pick("Repeat Delay (ms)", ["200", "250", "300", "400", "450", "600"], select=cur_rd, lines=6)
+            if val:
+                _set_conf_kv("repeat_delay", val)
+        elif key == "kb_options":
+            opts = [
+                "(none)",
+                "grp:alt_shift_toggle",
+                "grp:caps_toggle",
+                "grp:win_space_toggle",
+                "grp:ctrl_shift_toggle",
+                "ctrl:nocaps",
+                "grp:alt_shift_toggle,ctrl:nocaps",
+            ]
+            val = _pick("XKB Options", opts, select=cur_ko or "(none)", width=44, lines=8)
+            if val:
+                _set_conf_kv("kb_options", "" if val == "(none)" else val)
+        elif key == "xcursor_size":
+            val = _pick("Cursor Size", ["16", "20", "24", "32", "48"], select=cur_xc, lines=5)
+            if val:
+                _set_conf_kv("xcursor_size", val)
+
+
+def _edit_config() -> None:
+    _ensure_conf()
+    editor = os.environ.get("EDITOR", "")
+    if not editor:
+        for cand in ("nvim", "vim", "nano", "vi"):
+            if shutil.which(cand):
+                editor = cand
+                break
+    if not editor:
+        _notify("Edit Config", "No editor found (nvim/vim/nano/vi)")
+        return
+    term = shutil.which("foot") or shutil.which("st") or shutil.which("alacritty")
+    if term:
+        subprocess.Popen([term, "-e", "sh", "-c", '"$1" "$2" && (command -v cruorctl >/dev/null 2>&1 && cruorctl reload || true)', "_", editor, str(WM_CONF)])
+    else:
+        _notify("Edit Config", f"Edit {WM_CONF} in terminal")
+
+
 def _menu_bar_modules() -> None:
     while True:
         cur_raw = _get_conf_val("bar_modules")
@@ -326,14 +493,18 @@ def _run_menu() -> int:
             "Theme",
             "Wallpaper",
             "Display",
+            "Display Scale",
+            "Layout & Gaps",
             "Bar Position",
             "Bar Modules",
             "Keyboard Layout",
+            "Input & Behavior",
             "Shortcuts",
+            "Edit Config",
         ]
         if has_min:
             entries.append("Restore Window")
-        choice = _pick("Settings", entries, lines=10)
+        choice = _pick("Settings", entries, lines=14)
         if not choice:
             return 0
         if choice == "Theme":
@@ -348,15 +519,28 @@ def _run_menu() -> int:
         elif choice == "Wallpaper":
             act = _pick(
                 "Wallpaper",
-                ["Pick", "Pick + Theme", "Pick + Blur", "Pick + Theme + Blur", "Mode", "Clear"],
-                lines=6,
+                [
+                    "Pick",
+                    "Pick + Theme (auto)",
+                    "Pick + Theme (light)",
+                    "Pick + Theme (dark)",
+                    "Pick + Blur",
+                    "Pick + Theme + Blur",
+                    "Mode",
+                    "Clear",
+                ],
+                lines=8,
             )
-            if act in ("Pick", "Pick + Theme", "Pick + Blur", "Pick + Theme + Blur") and shutil.which("cruor-wallpaper"):
+            if act and act.startswith("Pick") and shutil.which("cruor-wallpaper"):
                 pic_dir = Path.home() / "Pictures"
                 pic_dir.mkdir(parents=True, exist_ok=True)
                 cmd = ["cruor-wallpaper", "--pick"]
                 if "Theme" in act:
                     cmd.append("--theme")
+                if "(light)" in act:
+                    cmd.append("--light")
+                elif "(dark)" in act:
+                    cmd.append("--dark")
                 if "Blur" in act:
                     cmd.append("--blur")
                 r = subprocess.run(cmd, check=False, capture_output=True, text=True)
@@ -392,6 +576,10 @@ def _run_menu() -> int:
                 subprocess.run(["cruor-wallpaper", "--clear"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif choice == "Display":
             _pick_display_mode()
+        elif choice == "Display Scale":
+            _pick_display_scale()
+        elif choice == "Layout & Gaps":
+            _menu_layout_and_gaps()
         elif choice == "Bar Position":
             pos = _pick("Bar Position", ["bottom", "top", "left", "right"], select=_get_conf_val("bar_position") or "bottom", lines=4)
             if pos:
@@ -410,9 +598,14 @@ def _run_menu() -> int:
                     kept_opts = [o for o in kept_opts if not o.startswith("grp:")]
                 _set_conf_kv("kb_layout", lay, reload_wm=False)
                 _set_conf_kv("kb_options", ",".join(kept_opts))
+        elif choice == "Input & Behavior":
+            _menu_input_behavior()
         elif choice == "Shortcuts":
             if shutil.which("cruor-shortcuts"):
                 subprocess.run(["cruor-shortcuts"], check=False)
+        elif choice == "Edit Config":
+            _edit_config()
+            return 0
         elif choice == "Restore Window":
             _menu_restore_minimized()
             return 0

@@ -308,6 +308,7 @@ notebook > header > tabs > tab:checked {
     background-color: @cruor_surface;
     color: @cruor_fg;
     border-bottom: 2px solid @cruor_accent;
+    box-shadow: inset 0 -2px @cruor_border_active;
 }
 separator {
     background-color: @cruor_border_inactive;
@@ -329,7 +330,7 @@ button, button.toggle, button:not(.circular) {
 button > label, button label {
     color: @cruor_fg;
 }
-button:disabled, button:disabled > label {
+button:disabled, button:disabled > label, button:disabled label {
     color: @cruor_fg_dim;
     background-color: @cruor_bar;
 }
@@ -344,7 +345,8 @@ button:checked, button.suggested-action {
     background-color: @cruor_border_active;
     color: @cruor_accent_fg;
 }
-button:checked > label, button.suggested-action > label {
+button:checked > label, button.suggested-action > label,
+button:checked label, button.suggested-action label {
     color: @cruor_accent_fg;
 }
 .view, .view text, textview, textview text, textview > text, textview > border {
@@ -369,7 +371,8 @@ menu menuitem:hover, popover modelbutton:hover {
 scale trough, progressbar trough {
     background-color: @cruor_surface;
 }
-scale highlight, progressbar progress {
+scale highlight, scale > trough > highlight,
+progressbar progress, progressbar > trough > progress {
     background-color: @cruor_accent;
 }
 entry:focus {
@@ -409,6 +412,21 @@ EOF
         } > "$tmp_css"
         mv -f "$tmp_css" "$gdir/gtk.css"
     fi
+    case "$gdir" in
+        */gtk-3.0)
+            for galc_base in "$(dirname "$gdir")/galculator" "${HOME:-}/AUR-Home/.config/galculator"; do
+                if [ "$galc_base" = "$(dirname "$gdir")/galculator" ] || [ -d "${HOME:-}/AUR-Home" ]; then
+                    mkdir -p "$galc_base"
+                    upsert_ini_keys "$galc_base/galculator.conf" "general" \
+                        "display_bkg_color=${bar_bg}" \
+                        "display_result_color=${fg}" \
+                        "display_stack_color=${fg}" \
+                        "display_module_color=${fg_dim}" \
+                        "display_active_mod_color=${accent}"
+                fi
+            done
+            ;;
+    esac
 }
 
 apply_theme() {
@@ -833,6 +851,7 @@ pal = [colors[2], colors[3], colors[4], colors[5], colors[6], colors[7], colors[
        colors[9], colors[10], colors[11], colors[12], colors[13], colors[14], colors[15], fg]
 for i, hx in enumerate(pal):
     seq += f"\033]4;{i};{hx}\007".encode()
+uid = os.getuid()
 tmux_passthrough = False
 tmux_socks = []
 tm_dir = Path(f"/tmp/tmux-{uid}")
@@ -851,7 +870,6 @@ for sock in tmux_socks:
             break
     except (OSError, subprocess.SubprocessError):
         pass
-uid = os.getuid()
 term_parents = {"foot", "footclient", "alacritty", "kitty", "st", "wezterm-gui", "ghostty", "xterm", "urxvt"}
 safe_pts = {}
 proc_dir = Path("/proc")

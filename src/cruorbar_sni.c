@@ -211,12 +211,35 @@ static void scale_argb_icon(struct cruor_sni_item *it, int sw, int sh, const uin
     it->has_icon = true;
 }
 
-static bool load_icon_from_png(struct cruor_sni_item *it, const char *png_path) {
+struct png_fd_ctx {
+    int fd;
+    size_t remaining;
+};
+
+static cairo_status_t png_read_from_fd(void *closure, unsigned char *data, unsigned int length) {
+    struct png_fd_ctx *ctx = closure;
+    if (length > ctx->remaining) return CAIRO_STATUS_READ_ERROR;
+    size_t off = 0;
+    while (off < length) {
+        ssize_t n = read(ctx->fd, data + off, length - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return CAIRO_STATUS_READ_ERROR;
+        }
+        if (n == 0) return CAIRO_STATUS_READ_ERROR;
+        off += (size_t)n;
+    }
+    ctx->remaining -= length;
+    return CAIRO_STATUS_SUCCESS;
+}
+
+static bool load_icon_from_png_fd(struct cruor_sni_item *it, int fd) {
     struct stat st;
-    if (stat(png_path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 4 * 1024 * 1024) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 4 * 1024 * 1024) {
         return false;
     }
-    cairo_surface_t *src = cairo_image_surface_create_from_png(png_path);
+    struct png_fd_ctx ctx = { .fd = fd, .remaining = (size_t)st.st_size };
+    cairo_surface_t *src = cairo_image_surface_create_from_png_stream(png_read_from_fd, &ctx);
     if (!src || cairo_surface_status(src) != CAIRO_STATUS_SUCCESS) {
         if (src) cairo_surface_destroy(src);
         return false;
@@ -245,6 +268,14 @@ static bool load_icon_from_png(struct cruor_sni_item *it, const char *png_path) 
     cairo_surface_destroy(src);
     it->has_icon = true;
     return true;
+}
+
+static bool load_icon_from_png(struct cruor_sni_item *it, const char *png_path) {
+    int fd = open(png_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool ok = load_icon_from_png_fd(it, fd);
+    close(fd);
+    return ok;
 }
 
 static bool has_suffix_ci(const char *s, const char *suf) {
@@ -313,6 +344,23 @@ static bool try_convert_svg_async(struct cruor_sni *sni, struct cruor_sni_item *
     return true;
 }
 
+static bool try_icon_file_nofollow(struct cruor_sni *sni, struct cruor_sni_item *it, const char *path) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return false;
+    }
+    if (has_suffix_ci(path, ".svg")) {
+        close(fd);
+        return try_convert_svg_async(sni, it, path);
+    }
+    bool ok = load_icon_from_png_fd(it, fd);
+    close(fd);
+    return ok;
+}
+
 static bool try_icon_file(struct cruor_sni *sni, struct cruor_sni_item *it, const char *path) {
     if (access(path, R_OK) != 0) return false;
     if (has_suffix_ci(path, ".svg")) return try_convert_svg_async(sni, it, path);
@@ -339,15 +387,7 @@ static void resolve_icon_name(struct cruor_sni *sni, struct cruor_sni_item *it) 
     }
     if (it->icon_name[0] == '/') {
         if (has_suffix_ci(it->icon_name, ".png") || has_suffix_ci(it->icon_name, ".svg")) {
-            int fd = open(it->icon_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-            if (fd >= 0) {
-                struct stat st;
-                bool ok = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
-                close(fd);
-                if (ok) {
-                    try_icon_file(sni, it, it->icon_name);
-                }
-            }
+            try_icon_file_nofollow(sni, it, it->icon_name);
         }
         return;
     }
@@ -357,9 +397,9 @@ static void resolve_icon_name(struct cruor_sni *sni, struct cruor_sni_item *it) 
     char p[512];
     if (it->icon_theme_path[0] && !has_dotdot_segment(it->icon_theme_path)) {
         snprintf(p, sizeof(p), "%s/%s.png", it->icon_theme_path, it->icon_name);
-        if (try_icon_file(sni, it, p)) return;
+        if (try_icon_file_nofollow(sni, it, p)) return;
         snprintf(p, sizeof(p), "%s/%s.svg", it->icon_theme_path, it->icon_name);
-        if (try_icon_file(sni, it, p)) return;
+        if (try_icon_file_nofollow(sni, it, p)) return;
     }
     static const char *sizes[] = {"16x16", "22x22", "24x24", "32x32", "48x48", "64x64", "128x128", "256x256", NULL};
     static const char *themes[] = {"hicolor", "Adwaita", "Papirus", "Papirus-Dark", "breeze", "breeze-dark", "HighContrast", NULL};

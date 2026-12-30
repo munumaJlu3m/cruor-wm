@@ -649,6 +649,7 @@ def _extract_palette_theme(src: Path, *, light: bool | None = None) -> None:
         key = (r // 32, g // 32, b // 32)
         buckets.setdefault(key, []).append((r, g, b))
     ranked = sorted(buckets.values(), key=len, reverse=True)
+    import colorsys, math
     avg = lambda grp: (
         sum(c[0] for c in grp) // len(grp),
         sum(c[1] for c in grp) // len(grp),
@@ -656,9 +657,39 @@ def _extract_palette_theme(src: Path, *, light: bool | None = None) -> None:
     )
     lum = lambda c: 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
     sat = lambda c: (max(c) - min(c)) / (max(c) + 1.0)
-    colors = [avg(g) for g in ranked[:32]]
+    desat = lambda c, amt: (
+        int(c[0] * (1.0 - amt) + lum(c) * amt),
+        int(c[1] * (1.0 - amt) + lum(c) * amt),
+        int(c[2] * (1.0 - amt) + lum(c) * amt),
+    )
+    hue_of = lambda c: colorsys.rgb_to_hsv(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0)[0]
+    hue_dist = lambda a, b: min(abs(hue_of(a) - hue_of(b)), 1.0 - abs(hue_of(a) - hue_of(b)))
+    min_bucket = max(3, int(len(samples) * 0.004))
+    candidates = [(avg(g), len(g)) for g in ranked[:48]]
+    colors = [c for c, _ in candidates]
     dark = min(colors, key=lum)
-    accent = max(colors, key=lambda c: (sat(c) ** 1.5) * (0.45 + 0.55 * (lum(c) / 255.0)))
+
+    def _accent_score(item: tuple[tuple[int, int, int], int]) -> float:
+        c, cnt = item
+        l = lum(c)
+        s = sat(c)
+        weight = math.log1p(cnt)
+        if cnt < min_bucket:
+            weight *= 0.25
+        # Penalize near-black and near-white buckets
+        l_pen = 1.0
+        if l < 35:
+            l_pen = max(0.12, l / 35.0)
+        elif l > 225:
+            l_pen = max(0.12, (255.0 - l) / 30.0)
+        l_mid = 1.0 - min(1.0, abs(l - 135.0) / 145.0) * 0.45
+        return (s ** 1.4) * weight * l_pen * l_mid
+
+    accent_item = max(candidates, key=_accent_score)
+    accent = accent_item[0]
+    bg_tint = desat(accent, 0.45)
+    sec_candidates = [it for it in candidates if hue_dist(it[0], accent) >= 0.14 and sat(it[0]) >= 0.14 and it[1] >= min_bucket]
+    secondary = max(sec_candidates, key=_accent_score)[0] if sec_candidates else accent
     scale = lambda c, f: (max(0, min(255, int(c[0] * f))), max(0, min(255, int(c[1] * f))), max(0, min(255, int(c[2] * f))))
     mix = lambda a, b, t: (int(a[0] * (1 - t) + b[0] * t), int(a[1] * (1 - t) + b[1] * t), int(a[2] * (1 - t) + b[2] * t))
     hx = lambda c: f"#{c[0]:02x}{c[1]:02x}{c[2]:02x}"
@@ -705,22 +736,22 @@ def _extract_palette_theme(src: Path, *, light: bool | None = None) -> None:
         mean_lum = sum(_srgb_lum(c) for c in samples) / max(1, len(samples))
         light = mean_lum >= 0.40
     if light:
-        bg = _clamp_lum(mix((238, 236, 232), accent, 0.08), 0.78, 0.90)
-        bar_bg = _clamp_lum(mix((226, 224, 220), accent, 0.12), 0.68, 0.80)
-        surface = _clamp_lum(mix((214, 212, 208), accent, 0.16), 0.58, 0.72)
+        bg = _clamp_lum(mix((238, 236, 232), bg_tint, 0.08), 0.78, 0.90)
+        bar_bg = _clamp_lum(mix((226, 224, 220), bg_tint, 0.12), 0.68, 0.80)
+        surface = _clamp_lum(mix((214, 212, 208), bg_tint, 0.16), 0.58, 0.72)
         fg = _lift_contrast(bar_bg, (20, 20, 24), 7.5, 0.75)
         border_ac = _lift_contrast(bg, scale(accent, 0.65), 3.4, 0.35)
         if _wcag_cr(bg, border_ac) < 3.4:
             border_ac = _lift_contrast(bg, fg, 3.4, 0.35)
-        border_in = _lift_contrast(bg, accent, 1.45, 0.25)
+        border_in = _lift_contrast(bg, secondary, 1.45, 0.25)
         if _wcag_cr(bg, border_in) < 1.45 or _wcag_cr(border_in, border_ac) < 1.6:
             border_in = _lift_contrast(bg, fg, 1.45, 0.18)
         fg_dim = _lift_contrast(bar_bg, fg, 4.5, 0.52)
     else:
-        bg = _clamp_lum(scale(dark, 0.35), 0.008, 0.025)
-        bar_bg = _clamp_lum(mix(bg, accent, 0.10), 0.014, 0.036)
-        surface = _clamp_lum(mix(bg, accent, 0.18), 0.022, 0.055)
-        fg = mix((232, 230, 234), accent, 0.10)
+        bg = _clamp_lum(desat(scale(dark, 0.35), 0.35), 0.008, 0.025)
+        bar_bg = _clamp_lum(mix(bg, bg_tint, 0.10), 0.014, 0.036)
+        surface = _clamp_lum(mix(bg, bg_tint, 0.18), 0.022, 0.055)
+        fg = mix((232, 230, 234), bg_tint, 0.10)
         if _wcag_cr(bar_bg, fg) < 10.0:
             fg = _lift_contrast(bar_bg, (242, 240, 244), 10.0, 0.25)
 
@@ -733,7 +764,7 @@ def _extract_palette_theme(src: Path, *, light: bool | None = None) -> None:
         if _wcag_cr(bg, border_ac) < 3.2:
             border_ac = _lift_contrast(bg, fg, 3.2, 0.35)
 
-        border_in = _lift_contrast(bg, accent, 1.48, 0.28)
+        border_in = _lift_contrast(bg, secondary, 1.48, 0.28)
         if _wcag_cr(bg, border_in) < 1.48 or _wcag_cr(border_in, border_ac) < 1.8:
             border_in = _lift_contrast(bg, fg, 1.48, 0.16)
         if _wcag_cr(border_in, border_ac) < 1.8:
