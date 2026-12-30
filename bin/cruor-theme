@@ -318,28 +318,53 @@ headerbar, .titlebar, menubar, toolbar {
     border-bottom: 1px solid @cruor_border_inactive;
     box-shadow: none;
 }
-button:not(.circular):not(.toggle) {
+button, button.toggle, button:not(.circular) {
     background-color: @cruor_surface;
     color: @cruor_fg;
     border: 1px solid @cruor_border_inactive;
     border-radius: 0;
     box-shadow: none;
+    background-image: none;
+}
+button > label, button label {
+    color: @cruor_fg;
+}
+button:disabled, button:disabled > label {
+    color: @cruor_fg_dim;
+    background-color: @cruor_bar;
 }
 switch, switch slider, check, radio {
     border-radius: 999px;
 }
 button:hover {
     border-color: @cruor_border_active;
+    background-color: @cruor_bar;
 }
 button:checked, button.suggested-action {
     background-color: @cruor_border_active;
     color: @cruor_accent_fg;
 }
-entry, textview, textview text, list, listview, row, treeview, columnview, spinbutton, combobox button, dropdown button {
+button:checked > label, button.suggested-action > label {
+    color: @cruor_accent_fg;
+}
+.view, .view text, textview, textview text, textview > text, textview > border {
+    background-color: @cruor_bar;
+    color: @cruor_fg;
+}
+entry, entry > text, textview, textview text, list, listview, row, treeview, columnview, spinbutton, combobox button, combobox > box > button, dropdown button {
     background-color: @cruor_bar;
     color: @cruor_fg;
     border: 1px solid @cruor_border_inactive;
     border-radius: 0;
+    background-image: none;
+}
+menu menuitem, popover modelbutton {
+    color: @cruor_fg;
+    background-color: @cruor_bar;
+}
+menu menuitem:hover, popover modelbutton:hover {
+    color: @cruor_accent_fg;
+    background-color: @cruor_border_active;
 }
 scale trough, progressbar trough {
     background-color: @cruor_surface;
@@ -809,12 +834,23 @@ pal = [colors[2], colors[3], colors[4], colors[5], colors[6], colors[7], colors[
 for i, hx in enumerate(pal):
     seq += f"\033]4;{i};{hx}\007".encode()
 tmux_passthrough = False
-try:
-    tr = subprocess.run(["tmux", "show-options", "-gv", "allow-passthrough"], capture_output=True, text=True, timeout=1)
-    if tr.returncode == 0 and tr.stdout.strip() in ("on", "all"):
-        tmux_passthrough = True
-except (OSError, subprocess.SubprocessError):
-    pass
+tmux_socks = []
+tm_dir = Path(f"/tmp/tmux-{uid}")
+if tm_dir.is_dir():
+    for sp in tm_dir.iterdir():
+        if sp.is_socket():
+            tmux_socks.append(str(sp))
+if not tmux_socks:
+    tmux_socks = [None]
+for sock in tmux_socks:
+    try:
+        cmd = ["tmux"] + (["-S", sock] if sock else []) + ["show-options", "-gv", "allow-passthrough"]
+        tr = subprocess.run(cmd, capture_output=True, text=True, timeout=1)
+        if tr.returncode == 0 and tr.stdout.strip() in ("on", "all"):
+            tmux_passthrough = True
+            break
+    except (OSError, subprocess.SubprocessError):
+        pass
 uid = os.getuid()
 term_parents = {"foot", "footclient", "alacritty", "kitty", "st", "wezterm-gui", "ghostty", "xterm", "urxvt"}
 safe_pts = {}

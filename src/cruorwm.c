@@ -207,6 +207,7 @@ struct cruor_view {
     bool mapped;
     bool floating;
     bool auto_floated;
+    bool user_tiled;
     bool maximized;
     bool fullscreen;
     bool minimized;
@@ -2645,7 +2646,7 @@ static void arrange_output_views(struct cruor_output *out) {
             int bw = view_border_width(tv);
             int alloc_w = (i < snm) ? smw : ssw;
             int alloc_h = (i < snm) ? smh : ssh;
-            bool too_big = (!tv->has_float_rule && (min_w > 0 || min_h > 0) &&
+            bool too_big = (!tv->has_float_rule && !tv->user_tiled && (min_w > 0 || min_h > 0) &&
                             ((min_w > 0 && min_w + 2 * bw > alloc_w) ||
                              (min_h > 0 && min_h + 2 * bw > alloc_h)));
             if (too_big && (kept + (n_tiled - i - 1)) >= 1) {
@@ -2793,6 +2794,7 @@ static void toggle_view_floating(struct cruor_view *v, bool preserve_geom) {
     if (out && out->ws_modes[v->workspace] == WS_MODE_FLOAT) return;
     v->floating = !(v->floating || v->auto_floated);
     v->auto_floated = false;
+    v->user_tiled = !v->floating;
     v->maximized = false;
     if (v->floating) {
         if (preserve_geom) {
@@ -4956,7 +4958,13 @@ static void handle_lock_destroy(struct wl_listener *listener, void *data) {
                     wl_event_source_timer_update(server->lock_respawn_timer, delay_ms);
                 }
             } else {
-                wlr_log(WLR_ERROR, "swaylock crash loop detected; stopping automatic respawn");
+                wlr_log(WLR_ERROR, "swaylock crash loop detected; retrying every 15s (switch to VT2 with Ctrl+Alt+F2 to recover)");
+                if (!server->lock_respawn_timer) {
+                    server->lock_respawn_timer = wl_event_loop_add_timer(server->event_loop, lock_respawn_timer_cb, server);
+                }
+                if (server->lock_respawn_timer) {
+                    wl_event_source_timer_update(server->lock_respawn_timer, 15000);
+                }
             }
         }
     }

@@ -703,7 +703,7 @@ def _extract_palette_theme(src: Path, *, light: bool | None = None) -> None:
 
     if light is None:
         mean_lum = sum(_srgb_lum(c) for c in samples) / max(1, len(samples))
-        light = mean_lum >= 0.58
+        light = mean_lum >= 0.40
     if light:
         bg = _clamp_lum(mix((238, 236, 232), accent, 0.08), 0.78, 0.90)
         bar_bg = _clamp_lum(mix((226, 224, 220), accent, 0.12), 0.68, 0.80)

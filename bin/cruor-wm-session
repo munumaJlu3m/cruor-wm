@@ -120,6 +120,14 @@ run_startup() {
     ensure_audio_proc pipewire-pulse 1
     ensure_audio_proc wireplumber 1
     if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+        if command -v gsettings >/dev/null 2>&1; then
+            gtk_ini="${CFG_HOME}/gtk-3.0/settings.ini"
+            if [ -f "$gtk_ini" ] && grep -q '^gtk-application-prefer-dark-theme=0' "$gtk_ini"; then
+                gsettings set org.gnome.desktop.interface color-scheme 'default' >/dev/null 2>&1 || true
+            else
+                gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' >/dev/null 2>&1 || true
+            fi
+        fi
         for pbin in /usr/libexec/xdg-desktop-portal-wlr /usr/libexec/xdg-desktop-portal-gtk /usr/libexec/xdg-desktop-portal; do
             pname="$(basename "$pbin")"
             if [ -x "$pbin" ] && ! pgrep -u "$UID_NUM" -f "^${pbin}(\$| )" >/dev/null 2>&1; then

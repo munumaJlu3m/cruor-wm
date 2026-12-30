@@ -677,7 +677,7 @@ static void async_cmd_finish(struct bar_state *st, enum async_cmd_id id, bool ok
             }
         }
         if (st->pop_kind == POPUP_AUDIO) {
-            int nh = 98;
+            int nh = 146;
             if (st->n_audio_items > 0) {
                 bool has_sink = false, has_src = false;
                 for (int i = 0; i < st->n_audio_items; i++) {
@@ -685,7 +685,7 @@ static void async_cmd_finish(struct bar_state *st, enum async_cmd_id id, bool ok
                     else has_sink = true;
                 }
                 nh = 10 + (has_sink ? 22 : 0) + (has_src ? 22 : 0) + ((has_sink && has_src) ? 4 : 0) + st->n_audio_items * 24 + 8 + 34;
-                if (nh < 98) nh = 98;
+                if (nh < 146) nh = 146;
                 if (nh > 356) nh = 356;
             }
             if (st->pop_layer && st->pop_surface && st->pop_h != nh) {
@@ -2574,7 +2574,18 @@ static void toggle_popup(struct bar_state *st, struct bar_output *bo, enum popup
         int out_w = (bo && bo->width > 0) ? bo->width : 1920;
         pw = 420;
         if (st->theme.bar_pos < 2 && out_w > 24 && pw > out_w - 16) pw = out_w - 16;
-        ph = 98;
+        if (st->n_audio_items > 0) {
+            bool has_sink = false, has_src = false;
+            for (int i = 0; i < st->n_audio_items; i++) {
+                if (st->audio_items[i].is_source) has_src = true;
+                else has_sink = true;
+            }
+            ph = 10 + (has_sink ? 22 : 0) + (has_src ? 22 : 0) + ((has_sink && has_src) ? 4 : 0) + st->n_audio_items * 24 + 8 + 34;
+            if (ph < 146) ph = 146;
+            if (ph > 356) ph = 356;
+        } else {
+            ph = 146;
+        }
         st->pop_loading = st->have_wpctl;
         if (st->have_wpctl) trigger_audio_list(st);
     }

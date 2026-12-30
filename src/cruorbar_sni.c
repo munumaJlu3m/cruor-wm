@@ -319,16 +319,34 @@ static bool try_icon_file(struct cruor_sni *sni, struct cruor_sni_item *it, cons
     return load_icon_from_png(it, path);
 }
 
+static bool has_dotdot_segment(const char *path) {
+    const char *p = path;
+    while (*p) {
+        while (*p == '/') p++;
+        const char *seg = p;
+        while (*p && *p != '/') p++;
+        if (p - seg == 2 && seg[0] == '.' && seg[1] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void resolve_icon_name(struct cruor_sni *sni, struct cruor_sni_item *it) {
     if (!it->icon_name[0]) return;
-    if (strstr(it->icon_name, "..") != NULL) {
+    if (has_dotdot_segment(it->icon_name)) {
         return;
     }
     if (it->icon_name[0] == '/') {
         if (has_suffix_ci(it->icon_name, ".png") || has_suffix_ci(it->icon_name, ".svg")) {
-            struct stat st;
-            if (stat(it->icon_name, &st) == 0 && S_ISREG(st.st_mode)) {
-                try_icon_file(sni, it, it->icon_name);
+            int fd = open(it->icon_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd >= 0) {
+                struct stat st;
+                bool ok = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+                close(fd);
+                if (ok) {
+                    try_icon_file(sni, it, it->icon_name);
+                }
             }
         }
         return;
@@ -337,7 +355,7 @@ static void resolve_icon_name(struct cruor_sni *sni, struct cruor_sni_item *it) 
         return;
     }
     char p[512];
-    if (it->icon_theme_path[0] && strstr(it->icon_theme_path, "..") == NULL) {
+    if (it->icon_theme_path[0] && !has_dotdot_segment(it->icon_theme_path)) {
         snprintf(p, sizeof(p), "%s/%s.png", it->icon_theme_path, it->icon_name);
         if (try_icon_file(sni, it, p)) return;
         snprintf(p, sizeof(p), "%s/%s.svg", it->icon_theme_path, it->icon_name);
