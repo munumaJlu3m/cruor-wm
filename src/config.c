@@ -100,7 +100,7 @@ void cruor_config_defaults(struct cruor_config *cfg) {
     add_or_replace_bind(cfg, true, WLR_MODIFIER_CTRL, XKB_KEY_l, CRUOR_ACT_EXEC, 0, "swaylock");
     add_or_replace_bind(cfg, false, 0, XKB_KEY_Print, CRUOR_ACT_EXEC, 0, "cruor-screenshot full");
     add_or_replace_bind(cfg, false, WLR_MODIFIER_SHIFT, XKB_KEY_Print, CRUOR_ACT_EXEC, 0, "cruor-screenshot region");
-    add_or_replace_bind(cfg, false, 0, XKB_KEY_XF86AudioRaiseVolume, CRUOR_ACT_EXEC, 0, "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+");
+    add_or_replace_bind(cfg, false, 0, XKB_KEY_XF86AudioRaiseVolume, CRUOR_ACT_EXEC, 0, "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+");
     add_or_replace_bind(cfg, false, 0, XKB_KEY_XF86AudioLowerVolume, CRUOR_ACT_EXEC, 0, "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-");
     add_or_replace_bind(cfg, false, 0, XKB_KEY_XF86AudioMute, CRUOR_ACT_EXEC, 0, "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle");
     add_or_replace_bind(cfg, false, 0, XKB_KEY_XF86MonBrightnessUp, CRUOR_ACT_EXEC, 0, "brightnessctl set +5%");
@@ -136,7 +136,9 @@ static uint32_t parse_main_mod(const char *val) {
     }
     char *save = NULL;
     for (char *tok = strtok_r(buf, " \t", &save); tok; tok = strtok_r(NULL, " \t", &save)) {
-        if (strcasecmp(tok, "alt") == 0 || strcasecmp(tok, "mod1") == 0) {
+        if (strcasecmp(tok, "none") == 0 || strcasecmp(tok, "off") == 0) {
+            return 0;
+        } else if (strcasecmp(tok, "alt") == 0 || strcasecmp(tok, "mod1") == 0) {
             mask |= WLR_MODIFIER_ALT;
         } else if (strcasecmp(tok, "super") == 0 || strcasecmp(tok, "logo") == 0 ||
                    strcasecmp(tok, "mod4") == 0 || strcasecmp(tok, "win") == 0) {
@@ -168,11 +170,14 @@ static bool parse_combo(const char *combo, bool *out_main, uint32_t *out_mods, x
     *out_sym = XKB_KEY_NoSymbol;
 
     char *trimmed = trim_ws(buf);
+    if (strcmp(trimmed, "+") == 0) {
+        *out_sym = XKB_KEY_plus;
+        return true;
+    }
     bool trailing_plus = false;
     size_t tlen = strlen(trimmed);
     if (tlen >= 2 && trimmed[tlen - 1] == '+' && trimmed[tlen - 2] != '+') {
-        trailing_plus = true;
-        trimmed[tlen - 1] = '\0';
+        return false;
     } else if (tlen >= 2 && trimmed[tlen - 1] == '+' && trimmed[tlen - 2] == '+') {
         trailing_plus = true;
         trimmed[tlen - 1] = '\0';
@@ -292,9 +297,11 @@ static void parse_rule_line(struct cruor_config *cfg, char *rhs) {
         else if (strcasecmp(t, "fullscreen") == 0) tmp.set_fullscreen = true;
         else if (strcasecmp(t, "center") == 0) tmp.set_center = true;
         else if (strcasecmp(t, "no_border") == 0) tmp.set_no_border = true;
-        else if (strncasecmp(t, "ws", 2) == 0 && (t[2] == ' ' || t[2] == '\t')) {
-            int w = atoi(t + 3) - 1;
-            if (w >= 0 && w < 6) tmp.ws_idx = w;
+        else if (strncasecmp(t, "ws", 2) == 0 && (t[2] == ' ' || t[2] == '\t' || t[2] == ':')) {
+            char *endp = NULL;
+            long wnum = strtol(t + 3, &endp, 10);
+            if (!endp || *endp != '\0' || wnum < 1 || wnum > 6) return;
+            tmp.ws_idx = (int)(wnum - 1);
         }
     }
     if (!tmp.set_float && !tmp.set_tile && !tmp.set_fullscreen &&
@@ -305,11 +312,10 @@ static void parse_rule_line(struct cruor_config *cfg, char *rhs) {
 }
 
 static void parse_output_line(struct cruor_config *cfg, char *rhs) {
-    if (cfg->n_output_rules >= CRUOR_MAX_OUTPUT_RULES) return;
-    char *parts[6] = {0};
+    char *parts[8] = {0};
     int np = 0;
     char *save = NULL;
-    for (char *tok = strtok_r(rhs, ",", &save); tok && np < 6; tok = strtok_r(NULL, ",", &save)) {
+    for (char *tok = strtok_r(rhs, ",", &save); tok && np < 8; tok = strtok_r(NULL, ",", &save)) {
         parts[np++] = trim_ws(tok);
     }
     if (np < 1 || !*parts[0]) return;
@@ -320,12 +326,19 @@ static void parse_output_line(struct cruor_config *cfg, char *rhs) {
             break;
         }
     }
-    if (idx < 0) idx = cfg->n_output_rules++;
+    if (idx < 0) {
+        if (cfg->n_output_rules >= CRUOR_MAX_OUTPUT_RULES) return;
+        idx = cfg->n_output_rules++;
+    }
     struct cruor_output_rule *o = &cfg->output_rules[idx];
     memset(o, 0, sizeof(*o));
     o->scale = 1.0f;
     snprintf(o->name, sizeof(o->name), "%s", parts[0]);
     if (np >= 2) {
+        if (strcasecmp(parts[1], "disable") == 0 || strcasecmp(parts[1], "off") == 0) {
+            o->disabled = true;
+            return;
+        }
         int w = 0, h = 0;
         const char *at = strchr(parts[1], '@');
         if (sscanf(parts[1], "%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
@@ -349,8 +362,23 @@ static void parse_output_line(struct cruor_config *cfg, char *rhs) {
         float sc = (float)parse_float_c(parts[3]);
         if (sc >= 0.5f && sc <= 4.0f) o->scale = sc;
     }
-    if (np >= 5 && strcasecmp(parts[4], "vrr") == 0) {
-        o->vrr = true;
+    for (int pi = 4; pi < np; pi++) {
+        if (strcasecmp(parts[pi], "vrr") == 0) {
+            o->vrr = true;
+        } else if (strcasecmp(parts[pi], "disable") == 0 || strcasecmp(parts[pi], "off") == 0) {
+            o->disabled = true;
+        } else if (strncasecmp(parts[pi], "transform:", 10) == 0 || strncasecmp(parts[pi], "transform ", 10) == 0) {
+            const char *tv = parts[pi] + 10;
+            while (*tv == ' ' || *tv == '\t') tv++;
+            if (strcasecmp(tv, "normal") == 0 || strcmp(tv, "0") == 0) { o->transform = 0; o->has_transform = true; }
+            else if (strcmp(tv, "90") == 0) { o->transform = 1; o->has_transform = true; }
+            else if (strcmp(tv, "180") == 0) { o->transform = 2; o->has_transform = true; }
+            else if (strcmp(tv, "270") == 0) { o->transform = 3; o->has_transform = true; }
+            else if (strcasecmp(tv, "flipped") == 0) { o->transform = 4; o->has_transform = true; }
+            else if (strcasecmp(tv, "flipped-90") == 0) { o->transform = 5; o->has_transform = true; }
+            else if (strcasecmp(tv, "flipped-180") == 0) { o->transform = 6; o->has_transform = true; }
+            else if (strcasecmp(tv, "flipped-270") == 0) { o->transform = 7; o->has_transform = true; }
+        }
     }
 }
 
@@ -414,7 +442,7 @@ static bool parse_config_file(struct cruor_config *cfg, const char *path) {
             int nm = atoi(v);
             if (nm >= 1 && nm <= 4) cfg->nmaster = nm;
         } else if (strcasecmp(k, "kb_layout") == 0) {
-            snprintf(cfg->kb_layout, sizeof(cfg->kb_layout), "%s", v);
+            if (*v) snprintf(cfg->kb_layout, sizeof(cfg->kb_layout), "%s", v);
         } else if (strcasecmp(k, "kb_options") == 0) {
             snprintf(cfg->kb_options, sizeof(cfg->kb_options), "%s", v);
         } else if (strcasecmp(k, "natural_scroll") == 0) {
@@ -445,7 +473,7 @@ static bool parse_config_file(struct cruor_config *cfg, const char *path) {
             parse_output_line(cfg, v);
         } else if (strcasecmp(k, "exec_once") == 0) {
             if (cfg->n_exec_once < CRUOR_MAX_EXEC_ONCE && *v) {
-                snprintf(cfg->exec_once[cfg->n_exec_once++], 256, "%s", v);
+                snprintf(cfg->exec_once[cfg->n_exec_once++], 512, "%s", v);
             }
         }
     }
@@ -477,9 +505,9 @@ bool cruor_config_load(struct cruor_config *cfg) {
 }
 
 bool cruor_config_main_mod_active(const struct cruor_config *cfg, uint32_t pressed) {
+    if (cfg->main_mod == 0) return false;
     uint32_t m = pressed & CRUOR_ALL_MODS;
-    if ((m & cfg->main_mod) == 0) return false;
-    return (m & ~cfg->main_mod) == 0;
+    return m == cfg->main_mod;
 }
 
 static bool mods_match(const struct cruor_config *cfg, const struct cruor_keybind *b, uint32_t pressed) {
@@ -487,7 +515,8 @@ static bool mods_match(const struct cruor_config *cfg, const struct cruor_keybin
     if (!b->uses_main_mod) {
         return m == b->mods;
     }
-    if ((m & cfg->main_mod) == 0) return false;
+    if (cfg->main_mod == 0) return false;
+    if ((m & cfg->main_mod) != cfg->main_mod) return false;
     if ((m & b->mods) != b->mods) return false;
     uint32_t allowed = cfg->main_mod | b->mods;
     if ((m & ~allowed) != 0) return false;

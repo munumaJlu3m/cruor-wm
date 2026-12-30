@@ -37,6 +37,8 @@ struct cruor_theme {
     bool bar_show_cpu;
     char bar_modules[192];
     char bar_sep[16];
+    char font[96];
+    char urgent_hex[16];
 };
 
 void cruor_theme_defaults(struct cruor_theme *t);

@@ -6,7 +6,7 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
     export XDG_RUNTIME_DIR="/run/user/${UID_NUM}"
     if [ ! -d "$XDG_RUNTIME_DIR" ]; then
         if ! (mkdir -p "$XDG_RUNTIME_DIR" && chmod 0700 "$XDG_RUNTIME_DIR") 2>/dev/null; then
-            export XDG_RUNTIME_DIR="/tmp/cruor-runtime-${UID_NUM}"
+            export XDG_RUNTIME_DIR="/tmp/cruorwm-${UID_NUM}"
             if [ -e "$XDG_RUNTIME_DIR" ] && { [ -L "$XDG_RUNTIME_DIR" ] || [ ! -O "$XDG_RUNTIME_DIR" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; }; then
                 echo "cruor-wm-session: insecure runtime dir $XDG_RUNTIME_DIR" >&2
                 exit 1
@@ -22,7 +22,14 @@ if [ -z "${LANG:-}" ] || [ "$LANG" = "C" ]; then
 fi
 export XDG_CURRENT_DESKTOP=cruorwm
 export XDG_SESSION_TYPE=wayland
-export QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME:-qt6ct}"
+if [ -z "${QT_QPA_PLATFORMTHEME:-}" ] && [ -d /usr/lib/qt6/plugins/platformthemes ]; then
+    for _qt_p in /usr/lib/qt6/plugins/platformthemes/*qt6ct*; do
+        if [ -e "$_qt_p" ]; then
+            export QT_QPA_PLATFORMTHEME=qt6ct
+            break
+        fi
+    done
+fi
 
 CFG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 if [ ! -f "$CFG_HOME/cruor-wm/theme.conf" ]; then
@@ -37,16 +44,46 @@ if [ ! -d "${XDG_CACHE_HOME:-$HOME/.cache}/fontconfig" ] && command -v fc-cache 
     (setsid fc-cache >/dev/null 2>&1 </dev/null &)
 fi
 
+if [ -z "${WLR_NO_HARDWARE_CURSORS:-}" ] && [ -d /sys/class/drm ]; then
+    has_sw_gpu=0
+    has_hw_gpu=0
+    for drv in /sys/class/drm/card[0-9]*/device/driver; do
+        [ -L "$drv" ] || continue
+        dname="$(basename "$(readlink "$drv")")"
+        case "$dname" in
+            virtio-pci|virtio_gpu|bochs-drm|qxl|cirrus) has_sw_gpu=1 ;;
+            *) has_hw_gpu=1 ;;
+        esac
+    done
+    if [ "$has_sw_gpu" -eq 1 ] && [ "$has_hw_gpu" -eq 0 ]; then
+        export WLR_NO_HARDWARE_CURSORS=1
+    fi
+fi
+
 run_startup() {
     UID_NUM="$(id -u)"
+    STATE_DIR="${XDG_RUNTIME_DIR}/cruorwm-session"
+    mkdir -p "$STATE_DIR"
+    chmod 0700 "$STATE_DIR"
+    rm -f "$STATE_DIR/pids"
+    : > "$STATE_DIR/pids"
     if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-        dbus-update-activation-environment \
-            WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE \
-            QT_QPA_PLATFORMTHEME QT_QPA_PLATFORM SDL_VIDEODRIVER MOZ_ENABLE_WAYLAND \
-            CRUORWM_SOCK XCURSOR_THEME XCURSOR_SIZE >/dev/null 2>&1 || true
+        env_keys="WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE CRUORWM_SOCK"
+        for k in QT_QPA_PLATFORMTHEME QT_QPA_PLATFORM SDL_VIDEODRIVER MOZ_ENABLE_WAYLAND XCURSOR_THEME XCURSOR_SIZE; do
+            eval "val=\${$k:-}"
+            [ -n "$val" ] && env_keys="$env_keys $k"
+        done
+        # shellcheck disable=SC2086
+        dbus-update-activation-environment $env_keys >/dev/null 2>&1 || true
     fi
+    record_pid() {
+        p="$1"
+        st="$(awk '{print $22}' "/proc/$p/stat" 2>/dev/null || true)"
+        printf '%s:%s\n' "$p" "$st" >> "$STATE_DIR/pids"
+    }
     ensure_audio_proc() {
         proc="$1"
+        wait_pw="${2:-0}"
         command -v "$proc" >/dev/null 2>&1 || return 0
         if [ "$proc" = "pipewire" ] && [ -S "${XDG_RUNTIME_DIR}/pipewire-0" ]; then
             return 0
@@ -62,42 +99,121 @@ run_startup() {
                 fi
             done
         fi
-        if [ "$proc" = "wireplumber" ]; then
-            (setsid sh -c '
+        if [ "$wait_pw" -eq 1 ]; then
+            (
                 sock="${XDG_RUNTIME_DIR}/pipewire-0"
                 i=0
-                while [ ! -S "$sock" ] && [ "$i" -lt 20 ]; do
+                while [ ! -S "$sock" ] && [ "$i" -lt 30 ]; do
                     sleep 0.1
                     i=$((i + 1))
                 done
-                exec wireplumber
-            ' >/dev/null 2>&1 </dev/null &)
+                [ -S "$sock" ] || exit 0
+                exec "$proc"
+            ) >/dev/null 2>&1 </dev/null &
+            record_pid "$!"
         else
-            (setsid "$proc" >/dev/null 2>&1 </dev/null &)
+            "$proc" >/dev/null 2>&1 </dev/null &
+            record_pid "$!"
         fi
     }
-    ensure_audio_proc pipewire
-    ensure_audio_proc pipewire-pulse
-    ensure_audio_proc wireplumber
+    ensure_audio_proc pipewire 0
+    ensure_audio_proc pipewire-pulse 1
+    ensure_audio_proc wireplumber 1
+    if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+        for pbin in /usr/libexec/xdg-desktop-portal-wlr /usr/libexec/xdg-desktop-portal-gtk /usr/libexec/xdg-desktop-portal; do
+            pname="$(basename "$pbin")"
+            if [ -x "$pbin" ] && ! pgrep -u "$UID_NUM" -f "^${pbin}(\$| )" >/dev/null 2>&1; then
+                "$pbin" >/dev/null 2>&1 </dev/null &
+                record_pid "$!"
+                [ "$pname" = "xdg-desktop-portal-gtk" ] && sleep 0.1
+            fi
+        done
+    fi
+    if command -v wl-paste >/dev/null 2>&1 && command -v cliphist >/dev/null 2>&1; then
+        if ! pgrep -u "$UID_NUM" -f "wl-paste.*cliphist" >/dev/null 2>&1; then
+            wl-paste --watch cliphist store >/dev/null 2>&1 </dev/null &
+            record_pid "$!"
+        fi
+    fi
+    if command -v swayidle >/dev/null 2>&1 && [ -f "$CFG_HOME/swayidle/config" ]; then
+        if ! pgrep -u "$UID_NUM" -x swayidle >/dev/null 2>&1; then
+            swayidle -w >/dev/null 2>&1 </dev/null &
+            record_pid "$!"
+        fi
+    fi
+    if command -v kanshi >/dev/null 2>&1 && [ -f "$CFG_HOME/kanshi/config" ]; then
+        if ! pgrep -u "$UID_NUM" -x kanshi >/dev/null 2>&1; then
+            kanshi >/dev/null 2>&1 </dev/null &
+            record_pid "$!"
+        fi
+    fi
     sock="${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY:-wayland-0}"
+    wm_pid="${CRUORWM_PID:-$(pgrep -u "$UID_NUM" -x cruorwm | head -n1 || true)}"
+    wm_alive() {
+        [ -S "$sock" ] || return 1
+        [ -z "$wm_pid" ] || kill -0 "$wm_pid" 2>/dev/null
+    }
     supervise() {
         bin="$1"
         tries=0
         while [ "$tries" -lt 10 ]; do
-            [ -S "$sock" ] || exit 0
+            wm_alive || exit 0
             "$bin"
             rc=$?
             [ "$rc" -eq 0 ] && exit 0
-            [ -S "$sock" ] || exit 0
+            wm_alive || exit 0
             tries=$((tries + 1))
             sleep 1
-            [ -S "$sock" ] || exit 0
+            wm_alive || exit 0
         done
     }
     if command -v mako >/dev/null 2>&1; then
-        (supervise mako &)
+        (
+            tries=0
+            while [ "$tries" -lt 10 ]; do
+                wm_alive || exit 0
+                if pgrep -u "$UID_NUM" -x mako >/dev/null 2>&1; then
+                    exit 0
+                fi
+                mako
+                rc=$?
+                [ "$rc" -eq 0 ] && exit 0
+                if pgrep -u "$UID_NUM" -x mako >/dev/null 2>&1; then
+                    exit 0
+                fi
+                wm_alive || exit 0
+                tries=$((tries + 1))
+                sleep 1
+            done
+        ) &
+        record_pid "$!"
     fi
-    supervise /usr/bin/cruorbar
+    supervise /usr/bin/cruorbar &
+    record_pid "$!"
+    wait
+}
+
+cleanup_session() {
+    STATE_DIR="${XDG_RUNTIME_DIR}/cruorwm-session"
+    if [ -f "$STATE_DIR/pids" ]; then
+        kill_matching() {
+            sig="$1"
+            while IFS=: read -r pid start_t; do
+                case "$pid" in ''|*[!0-9]*) continue ;; esac
+                [ -r "/proc/$pid/stat" ] || continue
+                if [ -n "$start_t" ]; then
+                    cur_t="$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null || true)"
+                    [ "$cur_t" = "$start_t" ] || continue
+                fi
+                kill "-$sig" "$pid" 2>/dev/null || true
+            done < "$STATE_DIR/pids"
+        }
+        kill_matching TERM
+        sleep 0.2
+        kill_matching KILL
+        rm -f "$STATE_DIR/pids"
+    fi
+    rmdir "$STATE_DIR" 2>/dev/null || true
 }
 
 if [ "${1:-}" = "--startup" ]; then
@@ -105,9 +221,29 @@ if [ "${1:-}" = "--startup" ]; then
     exit 0
 fi
 
-STARTUP="/usr/bin/cruor-wm-session --startup"
+if [ "${1:-}" = "--run-inner" ]; then
+    trap cleanup_session EXIT
+    /usr/bin/cruorwm -s "/usr/bin/cruor-wm-session --startup" &
+    WM_PID=$!
+    trap 'kill -TERM "$WM_PID" 2>/dev/null || true' INT TERM HUP
+    rc=0
+    while true; do
+        if wait "$WM_PID"; then
+            rc=0
+            break
+        else
+            wrc=$?
+            if kill -0 "$WM_PID" 2>/dev/null; then
+                continue
+            fi
+            rc=$wrc
+            break
+        fi
+    done
+    exit "$rc"
+fi
 
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
-    exec dbus-run-session -- /usr/bin/cruorwm -s "$STARTUP"
+    exec dbus-run-session -- /usr/bin/cruor-wm-session --run-inner
 fi
-exec /usr/bin/cruorwm -s "$STARTUP"
+exec /usr/bin/cruor-wm-session --run-inner

@@ -5,6 +5,7 @@
 
 #include <assert.h>
 #include <cairo/cairo.h>
+#include <ctype.h>
 #include <drm_fourcc.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -75,6 +76,7 @@
 #include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
+#include <wlr/types/wlr_xdg_toplevel_icon_v1.h>
 #include <wlr/util/box.h>
 #include <wlr/util/edges.h>
 #include <wlr/util/log.h>
@@ -101,6 +103,7 @@ enum cursor_mode {
     CURSOR_PASSTHROUGH,
     CURSOR_MOVE,
     CURSOR_RESIZE,
+    CURSOR_SPLIT_RESIZE,
 };
 
 enum ws_mode {
@@ -362,6 +365,7 @@ struct cruor_server {
     struct wl_listener ext_ws_commit;
 
     struct wlr_text_input_manager_v3 *ti_mgr;
+    struct wl_listener xdg_set_icon;
     struct wl_listener new_ti;
     struct wl_list text_inputs;
     struct cruor_text_input *active_ti;
@@ -376,6 +380,9 @@ struct cruor_server {
     struct wl_listener new_vptr;
     struct wlr_virtual_keyboard_manager_v1 *vkb_mgr;
     struct wl_listener new_vkb;
+    struct wlr_screencopy_manager_v1 *screencopy_mgr;
+    struct wlr_data_control_manager_v1 *data_ctl_mgr;
+    struct wlr_ext_data_control_manager_v1 *ext_data_ctl_mgr;
 
     struct wlr_layer_shell_v1 *layer_shell;
     struct wl_listener new_layer_surface;
@@ -420,7 +427,7 @@ struct cruor_server {
     struct wl_list views;
     struct wl_list mru_views;
     struct cruor_view *focused_view;
-    int active_output_idx;
+    struct cruor_output *active_out;
     enum cruor_ws_mode prev_default_mode;
     int float_cascade;
     float master_ratio;
@@ -455,6 +462,10 @@ struct cruor_server {
 
     enum cursor_mode cursor_mode;
     struct cruor_view *grabbed_view;
+    struct cruor_output *split_out;
+    int split_ux;
+    int split_avail_w;
+    int split_gap;
     double grab_x, grab_y;
     struct wlr_box grab_geobox;
     uint32_t resize_edges;
@@ -490,6 +501,7 @@ static void arrange_output_views(struct cruor_output *out);
 static void arrange_output(struct cruor_output *output);
 static void focus_view(struct cruor_view *view);
 static void broadcast_ipc(struct cruor_server *server);
+static void process_cursor_motion(struct cruor_server *server, uint32_t time_msec);
 static void send_ipc_line(struct cruor_server *server, int fd, const char *line);
 static void update_output_manager_config(struct cruor_server *server);
 static void sync_ext_workspaces(struct cruor_output *out);
@@ -499,7 +511,6 @@ static void update_ime_focus(struct cruor_server *server, struct wlr_surface *su
 static void update_idle_inhibitors(struct cruor_server *server);
 static struct cruor_view *find_view_by_surface(struct cruor_server *server, struct wlr_surface *surface);
 static struct cruor_output *active_output(struct cruor_server *server);
-static int output_index(struct cruor_server *server, struct cruor_output *target);
 static bool view_is_floating(const struct cruor_view *v);
 static bool view_has_titlebar(const struct cruor_view *v);
 static int view_border_width(const struct cruor_view *v);
@@ -533,6 +544,10 @@ static bool view_is_floating(const struct cruor_view *v) {
     return false;
 }
 
+#ifdef HAVE_XWAYLAND
+static bool xwl_is_steam_helper(const struct wlr_xwayland_surface *xwl);
+#endif
+
 static bool view_has_titlebar(const struct cruor_view *v) {
     if (!v || v->override_redirect || v->fullscreen || v->no_border) return false;
     if (!view_is_floating(v)) return false;
@@ -540,6 +555,7 @@ static bool view_has_titlebar(const struct cruor_view *v) {
 #ifdef HAVE_XWAYLAND
         if (!v->xwl) return false;
         if (v->xwl->decorations & WLR_XWAYLAND_SURFACE_DECORATIONS_NO_TITLE) return false;
+        if (xwl_is_steam_helper(v->xwl)) return false;
         return true;
 #else
         return false;
@@ -691,8 +707,25 @@ static const struct wlr_buffer_impl cairo_buf_impl = {
     .end_data_ptr_access = cairo_buf_end_data_ptr_access,
 };
 
+static bool png_check_ihdr(const char *path, int max_dim) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    unsigned char hdr[24];
+    size_t n = fread(hdr, 1, sizeof(hdr), f);
+    fclose(f);
+    if (n < 24) return false;
+    static const unsigned char sig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+    if (memcmp(hdr, sig, 8) != 0 || memcmp(hdr + 12, "IHDR", 4) != 0) return false;
+    uint32_t w = ((uint32_t)hdr[16] << 24) | ((uint32_t)hdr[17] << 16) |
+                 ((uint32_t)hdr[18] << 8) | (uint32_t)hdr[19];
+    uint32_t h = ((uint32_t)hdr[20] << 24) | ((uint32_t)hdr[21] << 16) |
+                 ((uint32_t)hdr[22] << 8) | (uint32_t)hdr[23];
+    return w > 0 && h > 0 && w <= (uint32_t)max_dim && h <= (uint32_t)max_dim;
+}
+
 static struct wlr_buffer *load_wallpaper_png(const char *path, int *out_w, int *out_h) {
     if (!path || !*path) return NULL;
+    if (!png_check_ihdr(path, 8192)) return NULL;
     cairo_surface_t *raw = cairo_image_surface_create_from_png(path);
     if (!raw || cairo_surface_status(raw) != CAIRO_STATUS_SUCCESS) {
         if (raw) cairo_surface_destroy(raw);
@@ -739,6 +772,7 @@ static struct wlr_buffer *render_tiled_wallpaper(const char *path, int out_w, in
     if (pw > 8192) pw = 8192;
     if (ph > 8192) ph = 8192;
     if (pw <= 0 || ph <= 0) return NULL;
+    if (!png_check_ihdr(path, 8192)) return NULL;
     cairo_surface_t *raw = cairo_image_surface_create_from_png(path);
     if (!raw || cairo_surface_status(raw) != CAIRO_STATUS_SUCCESS) {
         if (raw) cairo_surface_destroy(raw);
@@ -813,17 +847,17 @@ static void apply_wallpaper_to_output(struct cruor_output *out) {
 
     struct wlr_buffer *buf = NULL;
     int bw = 0, bh = 0;
+    struct stat sb = {0};
+    struct timespec mt = {0};
+    off_t fsz = 0;
+    ino_t ino = 0;
+    if (wpath && *wpath && stat(wpath, &sb) == 0) {
+        mt = sb.st_mtim;
+        fsz = sb.st_size;
+        ino = sb.st_ino;
+    }
     if (wpath && *wpath && full.width > 0 && full.height > 0) {
         if (strcmp(wmode, "tile") == 0) {
-            struct stat sb = {0};
-            struct timespec mt = {0};
-            off_t fsz = 0;
-            ino_t ino = 0;
-            if (stat(wpath, &sb) == 0) {
-                mt = sb.st_mtim;
-                fsz = sb.st_size;
-                ino = sb.st_ino;
-            }
             float sc = out->wlr_output->scale >= 1.0f ? out->wlr_output->scale : 1.0f;
             int pw = (int)ceilf((float)full.width * sc);
             int ph = (int)ceilf((float)full.height * sc);
@@ -846,20 +880,12 @@ static void apply_wallpaper_to_output(struct cruor_output *out) {
             buf = out->wall_buf;
             bw = out->wall_w;
             bh = out->wall_h;
-        } else if (strcmp(wpath, server->wallpaper_path) == 0 && server->wallpaper_buf) {
+        } else if (strcmp(wpath, server->wallpaper_path) == 0 && server->wallpaper_buf &&
+                   same_stat(&server->wallpaper_mtime, server->wallpaper_size, server->wallpaper_ino, &mt, fsz, ino)) {
             buf = server->wallpaper_buf;
             bw = server->wallpaper_w;
             bh = server->wallpaper_h;
         } else {
-            struct stat sb = {0};
-            struct timespec mt = {0};
-            off_t fsz = 0;
-            ino_t ino = 0;
-            if (stat(wpath, &sb) == 0) {
-                mt = sb.st_mtim;
-                fsz = sb.st_size;
-                ino = sb.st_ino;
-            }
             if (strcmp(out->wall_path, wpath) != 0 || strcmp(out->wall_mode, wmode) != 0 ||
                 !same_stat(&out->wall_mtime, out->wall_size, out->wall_ino, &mt, fsz, ino)) {
                 if (out->wall_buf) { wlr_buffer_drop(out->wall_buf); out->wall_buf = NULL; }
@@ -1004,6 +1030,121 @@ static const char *view_app_id(struct cruor_view *v) {
 #endif
 }
 
+static bool is_steam_game_id(const char *s) {
+    if (!s || !*s) return false;
+    return strncasecmp(s, "steam_app_", 10) == 0 ||
+           strcasecmp(s, "steam_proton") == 0 ||
+           strncasecmp(s, "steamgame", 9) == 0;
+}
+
+static bool is_generic_steam_title(const char *s) {
+    if (!s || !*s) return true;
+    return strncasecmp(s, "steam_app_", 10) == 0 ||
+           strncasecmp(s, "steamgame", 9) == 0 ||
+           strcasecmp(s, "steam_proton") == 0;
+}
+
+static void view_display_name(struct cruor_view *v, char *buf, size_t cap) {
+    if (!buf || cap == 0) return;
+    buf[0] = '\0';
+    if (!v) return;
+
+    const char *app = view_app_id(v);
+    const char *inst = "";
+#ifdef HAVE_XWAYLAND
+    if (v->is_xwayland && v->xwl && v->xwl->instance) {
+        inst = v->xwl->instance;
+    }
+#endif
+    const char *raw = view_title(v);
+
+    if (is_steam_game_id(app) || is_steam_game_id(inst)) {
+        if (!is_generic_steam_title(raw)) {
+            snprintf(buf, cap, "%s", raw);
+        } else {
+            snprintf(buf, cap, "Steam Game");
+        }
+        return;
+    }
+
+    if (app && *app) {
+        static const struct {
+            const char *needle;
+            const char *label;
+            bool exact;
+        } app_map[] = {
+            {"org.mozilla.firefox", "Firefox", false},
+            {"firefox", "Firefox", false},
+            {"librewolf", "LibreWolf", false},
+            {"floorp", "Floorp", false},
+            {"zen_browser", "Zen", false},
+            {"zen-browser", "Zen", false},
+            {"zen-alpha", "Zen", false},
+            {"zen-beta", "Zen", false},
+            {"zen", "Zen", true},
+            {"ungoogled-chromium", "Chromium", false},
+            {"chromium", "Chromium", false},
+            {"google-chrome", "Chrome", false},
+            {"rustchrome", "RustChrome", false},
+            {"brave", "Brave", false},
+            {"vivaldi", "Vivaldi", false},
+            {"microsoft-edge", "Edge", false},
+            {"telegram", "Telegram", false},
+            {"materialgram", "Materialgram", false},
+            {"vesktop", "Vesktop", false},
+            {"discord", "Discord", false},
+            {"spotifast", "Spotifast", false},
+            {"spotify", "Spotify", false},
+            {"yapfast", "Yapfast", false},
+            {"oxigram", "Oxigram", false},
+            {"assemblium", "Assemblium", false},
+            {"steam", "Steam", true},
+            {"com.valvesoftware.steam", "Steam", true},
+            {"obsproject", "OBS", false},
+            {"obs", "OBS", true},
+            {"footclient", "foot", true},
+            {"foot", "foot", true},
+            {"vscodium", "VSCodium", false},
+            {"codium", "VSCodium", false},
+            {"code-oss", "VS Code", false},
+            {"code", "VS Code", true},
+            {"lutris", "Lutris", false},
+            {"heroic", "Heroic", false},
+            {"freesm", "Freesm", false},
+            {"qbittorrent", "qBittorrent", false},
+            {"mpv", "mpv", true},
+            {"imv", "imv", true},
+            {"swayimg", "swayimg", true},
+            {"vlc", "VLC", true},
+            {"zathura", "Zathura", true},
+            {"pavucontrol", "pavucontrol", false},
+        };
+        for (size_t i = 0; i < sizeof(app_map) / sizeof(app_map[0]); i++) {
+            bool hit = app_map[i].exact
+                ? (strcasecmp(app, app_map[i].needle) == 0)
+                : (strcasestr(app, app_map[i].needle) != NULL);
+            if (hit) {
+                snprintf(buf, cap, "%s", app_map[i].label);
+                return;
+            }
+        }
+        char tmp[160];
+        snprintf(tmp, sizeof(tmp), "%s", app);
+        size_t tlen = strlen(tmp);
+        if (tlen > 8 && strcasecmp(tmp + tlen - 8, ".desktop") == 0) {
+            tmp[tlen - 8] = '\0';
+        }
+        const char *dot = strrchr(tmp, '.');
+        const char *clean = (dot && dot[1]) ? (dot + 1) : tmp;
+        snprintf(buf, cap, "%s", clean);
+        return;
+    }
+
+    if (raw && *raw) {
+        snprintf(buf, cap, "%s", raw);
+    }
+}
+
 static pid_t view_pid(struct cruor_view *v) {
     if (!v) return -1;
     if (!v->is_xwayland) {
@@ -1034,35 +1175,27 @@ static void view_set_activated(struct cruor_view *v, bool act) {
 }
 
 static struct cruor_output *active_output(struct cruor_server *server) {
-    if (wl_list_empty(&server->outputs)) return NULL;
+    if (wl_list_empty(&server->outputs)) {
+        server->active_out = NULL;
+        return NULL;
+    }
     struct cruor_output *out;
     struct cruor_output *first_enabled = NULL;
-    int idx = 0;
     wl_list_for_each(out, &server->outputs, link) {
         bool en = out->wlr_output && out->wlr_output->enabled;
         if (en && !first_enabled) first_enabled = out;
-        if (idx == server->active_output_idx && en) return out;
-        idx++;
+        if (out == server->active_out && en) return out;
     }
     if (first_enabled) {
-        server->active_output_idx = output_index(server, first_enabled);
+        server->active_out = first_enabled;
         return first_enabled;
     }
-    server->active_output_idx = 0;
     wl_list_for_each(out, &server->outputs, link) {
+        server->active_out = out;
         return out;
     }
+    server->active_out = NULL;
     return NULL;
-}
-
-static int output_index(struct cruor_server *server, struct cruor_output *target) {
-    int idx = 0;
-    struct cruor_output *out;
-    wl_list_for_each(out, &server->outputs, link) {
-        if (out == target) return idx;
-        idx++;
-    }
-    return 0;
 }
 
 static struct cruor_output *view_output(struct cruor_view *v) {
@@ -1179,6 +1312,8 @@ static struct cruor_view *find_swallow_parent(struct cruor_view *child) {
         struct cruor_view *cand;
         wl_list_for_each(cand, &server->views, link) {
             if (cand == child || !cand->mapped || cand->swallowed_by) continue;
+            if (child->output && cand->output != child->output) continue;
+            if (!child->has_ws_rule && cand->workspace != child->workspace) continue;
             if (view_pid(cand) == pid && csv_matches(server->config.swallow_terms, view_app_id(cand))) {
                 return cand;
             }
@@ -1200,6 +1335,11 @@ static void swallow_view(struct cruor_view *parent, struct cruor_view *child) {
     if (parent->tree) {
         wlr_scene_node_set_enabled(&parent->tree->node, false);
         sync_view_popup_tree(parent);
+    }
+    if (child->server->focused_view == parent && child->workspace != parent->workspace) {
+        child->server->focused_view = NULL;
+        wlr_seat_keyboard_clear_focus(child->server->seat);
+        update_ime_focus(child->server, NULL);
     }
     sync_view_layer(child);
     if (child->output) {
@@ -1353,11 +1493,13 @@ static void sync_view_popup_tree(struct cruor_view *v) {
     if (!v || !v->popup_tree || !v->tree) return;
     int bw = view_border_width(v);
     int th = view_has_titlebar(v) ? CRUOR_TITLEBAR_H : 0;
+    int gx = 0, gy = 0;
+    view_content_origin(v, &gx, &gy);
     bool en = v->mapped && !v->minimized && !v->swallowed_by && v->tree->node.enabled &&
               !output_has_other_fullscreen(v) &&
               (v->override_redirect || (v->output && v->workspace == v->output->current_ws));
     wlr_scene_node_set_enabled(&v->popup_tree->node, en);
-    wlr_scene_node_set_position(&v->popup_tree->node, v->geom.x + bw, v->geom.y + bw + th);
+    wlr_scene_node_set_position(&v->popup_tree->node, v->geom.x + bw - gx, v->geom.y + bw + th - gy);
 }
 
 static void update_view_content_clip(struct cruor_view *v) {
@@ -1419,7 +1561,9 @@ static void update_view_frame(struct cruor_view *v) {
     if (show_tb) {
         int tb_w = w - 2 * bw;
         if (tb_w < 8) tb_w = 8;
-        const char *ttl = view_title(v);
+        char ttl_buf[160];
+        view_display_name(v, ttl_buf, sizeof(ttl_buf));
+        const char *ttl = ttl_buf;
         if (!v->titlebar_buf || !v->tb_wbuf || v->tb_w != tb_w ||
             fabsf(v->tb_scale - scale) > 0.01f ||
             v->tb_active != active || v->tb_max != v->maximized ||
@@ -1549,13 +1693,30 @@ static void foreign_handle_activate(struct wl_listener *listener, void *data) {
     focus_view(v);
 }
 
-static void foreign_handle_fullscreen(struct wl_listener *listener, void *data) {
-    struct cruor_view *v = wl_container_of(listener, v, ft_fullscreen);
-    struct wlr_foreign_toplevel_handle_v1_fullscreen_event *ev = data;
-    v->fullscreen = ev->fullscreen;
+static void set_view_fullscreen(struct cruor_view *v, bool fs) {
+    if (!v || v->fullscreen == fs) return;
+    if (fs) {
+        if (view_is_floating(v) && !v->maximized) {
+            v->restore_geom = v->float_geom;
+        }
+        v->maximized = false;
+        v->fullscreen = true;
+    } else {
+        v->fullscreen = false;
+        if (view_is_floating(v) && v->restore_geom.width >= 120 && v->restore_geom.height >= 80) {
+            v->float_geom = v->restore_geom;
+        }
+    }
+    sync_view_layer(v);
     if (v->output) arrange_output_views(v->output);
     update_idle_inhibitors(v->server);
     broadcast_ipc(v->server);
+}
+
+static void foreign_handle_fullscreen(struct wl_listener *listener, void *data) {
+    struct cruor_view *v = wl_container_of(listener, v, ft_fullscreen);
+    struct wlr_foreign_toplevel_handle_v1_fullscreen_event *ev = data;
+    set_view_fullscreen(v, ev->fullscreen);
 }
 
 static void foreign_handle_close(struct wl_listener *listener, void *data) {
@@ -1600,6 +1761,13 @@ static void spawn_cmd(struct cruor_server *server, const char *cmd) {
         setsid();
         pid_t grand = fork();
         if (grand == 0) {
+            sigset_t empty;
+            sigemptyset(&empty);
+            sigprocmask(SIG_SETMASK, &empty, NULL);
+            signal(SIGHUP, SIG_DFL);
+            signal(SIGTERM, SIG_DFL);
+            signal(SIGINT, SIG_DFL);
+            signal(SIGPIPE, SIG_DFL);
             execl("/bin/sh", "/bin/sh", "-c", cmd, (void *)NULL);
             _exit(127);
         }
@@ -1641,18 +1809,33 @@ static void active_kb_layout_short(struct cruor_server *server, char *out, size_
     if (!km) return;
     xkb_layout_index_t idx = xkb_state_serialize_layout(st, XKB_STATE_LAYOUT_EFFECTIVE);
     const char *name = xkb_keymap_layout_get_name(km, idx);
-    if (!name || !*name) return;
-    if (strstr(name, "Russian") || strstr(name, "russian")) snprintf(out, cap, "RU");
-    else if (strstr(name, "German")) snprintf(out, cap, "DE");
-    else if (strstr(name, "French")) snprintf(out, cap, "FR");
-    else if (strstr(name, "English") || strstr(name, "US")) snprintf(out, cap, "US");
-    else {
-        size_t i = 0;
-        for (; name[i] && i < 2 && i < cap - 1; i++) {
-            char ch = name[i];
-            out[i] = (ch >= 'a' && ch <= 'z') ? (char)(ch - 32) : ch;
+    if (name && *name) {
+        if (strstr(name, "Russian") || strstr(name, "russian")) snprintf(out, cap, "RU");
+        else if (strstr(name, "German")) snprintf(out, cap, "DE");
+        else if (strstr(name, "French")) snprintf(out, cap, "FR");
+        else if (strstr(name, "Spanish")) snprintf(out, cap, "ES");
+        else if (strstr(name, "Portuguese")) snprintf(out, cap, "PT");
+        else if (strstr(name, "Italian")) snprintf(out, cap, "IT");
+        else if (strstr(name, "Ukrainian")) snprintf(out, cap, "UA");
+        else if (strstr(name, "Polish")) snprintf(out, cap, "PL");
+        else if (strstr(name, "Japanese")) snprintf(out, cap, "JP");
+        else if (strstr(name, "Czech")) snprintf(out, cap, "CZ");
+        else if (strstr(name, "Swedish")) snprintf(out, cap, "SE");
+        else if (strstr(name, "Dutch")) snprintf(out, cap, "NL");
+        else if (strstr(name, "Turkish")) snprintf(out, cap, "TR");
+        else if (strstr(name, "Greek")) snprintf(out, cap, "GR");
+        else if (strstr(name, "Chinese")) snprintf(out, cap, "ZH");
+        else if (strstr(name, "Korean")) snprintf(out, cap, "KO");
+        else if (strstr(name, "UK") || strstr(name, "United Kingdom") || strstr(name, "British")) snprintf(out, cap, "GB");
+        else if (strstr(name, "English") || strstr(name, "US")) snprintf(out, cap, "US");
+        else {
+            size_t i = 0;
+            for (; name[i] && i < 2 && i < cap - 1; i++) {
+                char ch = name[i];
+                out[i] = (ch >= 'a' && ch <= 'z') ? (char)(ch - 32) : ch;
+            }
+            out[i] = '\0';
         }
-        out[i] = '\0';
     }
     if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED) > 0) {
         size_t len = strlen(out);
@@ -1661,15 +1844,31 @@ static void active_kb_layout_short(struct cruor_server *server, char *out, size_
 }
 
 static void cycle_kb_layout(struct cruor_server *server) {
+    xkb_layout_index_t target_next = 0;
+    bool have_target = false;
     struct cruor_keyboard *kb;
+    for (int pass = 0; pass < 2 && !have_target; pass++) {
+        wl_list_for_each(kb, &server->keyboards, link) {
+            if (pass == 0 && is_aux_keyboard(kb)) continue;
+            struct xkb_state *st = kb->wlr_keyboard->xkb_state;
+            struct xkb_keymap *km = st ? xkb_state_get_keymap(st) : NULL;
+            if (!km) continue;
+            xkb_layout_index_t count = xkb_keymap_num_layouts(km);
+            if (count <= 1) continue;
+            xkb_layout_index_t cur = xkb_state_serialize_layout(st, XKB_STATE_LAYOUT_EFFECTIVE);
+            target_next = (cur + 1) % count;
+            have_target = true;
+            break;
+        }
+    }
+    if (!have_target) return;
     wl_list_for_each(kb, &server->keyboards, link) {
         struct xkb_state *st = kb->wlr_keyboard->xkb_state;
         struct xkb_keymap *km = st ? xkb_state_get_keymap(st) : NULL;
         if (!km) continue;
         xkb_layout_index_t count = xkb_keymap_num_layouts(km);
         if (count <= 1) continue;
-        xkb_layout_index_t cur = xkb_state_serialize_layout(st, XKB_STATE_LAYOUT_EFFECTIVE);
-        xkb_layout_index_t next = (cur + 1) % count;
+        xkb_layout_index_t next = target_next % count;
         wlr_keyboard_notify_modifiers(
             kb->wlr_keyboard,
             kb->wlr_keyboard->modifiers.depressed,
@@ -1726,6 +1925,14 @@ static void reload_theme(struct cruor_server *server) {
         memcpy(server->theme.wall_outputs, prev_wo, sizeof(prev_wo));
     }
     server->theme_rev++;
+    if (server->tb_font) pango_font_description_free(server->tb_font);
+    const char *raw_font = server->theme.font[0] ? server->theme.font : "DejaVu Sans Mono";
+    char tb_font_spec[112];
+    size_t flen = strlen(raw_font);
+    bool has_size = (flen > 0 && isdigit((unsigned char)raw_font[flen - 1]));
+    if (has_size) snprintf(tb_font_spec, sizeof(tb_font_spec), "%s", raw_font);
+    else snprintf(tb_font_spec, sizeof(tb_font_spec), "%s 9.5", raw_font);
+    server->tb_font = pango_font_description_from_string(tb_font_spec);
     server->master_ratio = server->config.master_ratio;
     bool mr_changed = fabsf(prev_mr - server->config.master_ratio) > 0.001f;
     server->nmaster = server->config.nmaster;
@@ -1925,11 +2132,13 @@ static void format_state_line(struct cruor_server *server, char *buf, size_t cap
         }
     }
     const char *mode = (wm == WS_MODE_FLOAT) ? "FLOAT" : "TILE";
+    char title_buf[160] = {0};
     const char *title = "";
     if (server->focused_view && server->focused_view->mapped) {
         mode = server->focused_view->fullscreen ? "FULL"
             : (view_is_floating(server->focused_view) ? "FLOAT" : "TILE");
-        title = view_title(server->focused_view);
+        view_display_name(server->focused_view, title_buf, sizeof(title_buf));
+        title = title_buf;
     }
     char sanitized[160];
     size_t si = 0;
@@ -1980,10 +2189,12 @@ static void format_outstate_line(struct cruor_output *out, char *buf, size_t cap
         }
     }
     const char *mode = (wm == WS_MODE_FLOAT) ? "FLOAT" : "TILE";
+    char title_buf[160] = {0};
     const char *title = "";
     if (title_v) {
         mode = title_v->fullscreen ? "FULL" : (view_is_floating(title_v) ? "FLOAT" : "TILE");
-        title = view_title(title_v);
+        view_display_name(title_v, title_buf, sizeof(title_buf));
+        title = title_buf;
     }
     char sanitized[160];
     size_t si = 0;
@@ -2137,6 +2348,13 @@ static void focus_view(struct cruor_view *view) {
     }
     if (!view->override_redirect && view->output && view->workspace != view->output->current_ws) return;
 
+    struct cruor_layer *l;
+    wl_list_for_each(l, &server->layers, link) {
+        if (l->mapped && l->layer_surface->current.keyboard_interactive == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE) {
+            return;
+        }
+    }
+
     struct cruor_view *prev = server->focused_view;
     if (prev && prev != view) {
         view_set_activated(prev, false);
@@ -2147,7 +2365,7 @@ static void focus_view(struct cruor_view *view) {
         wl_list_insert(&server->mru_views, &view->mru_link);
     }
     if (view->output) {
-        server->active_output_idx = output_index(server, view->output);
+        server->active_out = view->output;
         if (view->workspace >= 0 && view->workspace < NUM_WORKSPACES) {
             view->output->urgent_mask &= ~(1u << view->workspace);
             sync_ext_workspaces(view->output);
@@ -2165,14 +2383,6 @@ static void focus_view(struct cruor_view *view) {
     }
 
     maybe_activate_constraint(server);
-
-    struct cruor_layer *l;
-    wl_list_for_each(l, &server->layers, link) {
-        if (l->mapped && l->layer_surface->current.keyboard_interactive == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE) {
-            broadcast_ipc(server);
-            return;
-        }
-    }
 
     update_ime_focus(server, NULL);
     struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
@@ -2212,7 +2422,7 @@ static bool apply_window_rules(struct cruor_view *v) {
     const char *ttl = view_title(v);
     for (int i = 0; i < v->server->config.n_rules; i++) {
         const struct cruor_window_rule *r = &v->server->config.rules[i];
-        if ((app && *app && strstr(app, r->match)) || (ttl && *ttl && strstr(ttl, r->match))) {
+        if ((app && *app && strcasestr(app, r->match)) || (ttl && *ttl && strcasestr(ttl, r->match))) {
             if (r->set_float) { v->floating = true; v->has_float_rule = true; }
             if (r->set_tile) { v->floating = false; v->has_float_rule = true; }
             if (r->set_fullscreen) v->fullscreen = true;
@@ -2238,7 +2448,7 @@ static void switch_workspace_on_output(struct cruor_output *out, int ws) {
     sync_output_visibility(out);
     sync_ext_workspaces(out);
 
-    server->active_output_idx = output_index(server, out);
+    server->active_out = out;
     server->focused_view = NULL;
     deactivate_constraint(server);
     update_idle_inhibitors(server);
@@ -2307,7 +2517,7 @@ static void move_focused_to_next_output(struct cruor_server *server) {
         v->float_geom.y = dst->usable_area.y + (dst->usable_area.height - v->float_geom.height) / 2;
     }
     wlr_cursor_warp(server->cursor, NULL, db.x + db.width * 0.5, db.y + db.height * 0.5);
-    server->active_output_idx = output_index(server, dst);
+    server->active_out = dst;
 
     arrange_output_views(src);
     arrange_output_views(dst);
@@ -2345,9 +2555,9 @@ static void arrange_output_views(struct cruor_output *out) {
             if (v->maximized) {
                 view_configure_geom(v, area.x, area.y, area.width, area.height);
             } else {
-                clamp_float_geom(v, &v->float_geom);
-                view_configure_geom(v, v->float_geom.x, v->float_geom.y,
-                                    v->float_geom.width, v->float_geom.height);
+                struct wlr_box clamped = v->float_geom;
+                clamp_float_geom(v, &clamped);
+                view_configure_geom(v, clamped.x, clamped.y, clamped.width, clamped.height);
             }
             continue;
         }
@@ -2493,13 +2703,16 @@ static void toggle_view_floating(struct cruor_view *v, bool preserve_geom) {
     if (v->floating) {
         if (preserve_geom) {
             v->float_geom = v->geom;
+            if (view_has_titlebar(v)) {
+                v->float_geom.height += CRUOR_TITLEBAR_H;
+            }
+            clamp_float_geom(v, &v->float_geom);
         } else if (v->float_geom.width < 120 || v->float_geom.height < 80) {
             init_float_geom(v, v->geom.width > 240 ? v->geom.width * 3 / 4 : 0,
                             v->geom.height > 180 ? v->geom.height * 3 / 4 : 0, false);
         } else if (!v->has_ssd_deco && !v->is_xwayland) {
             clamp_float_geom(v, &v->float_geom);
-        } else if (view_has_titlebar(v) && v->float_geom.height == v->geom.height) {
-            v->float_geom.height += CRUOR_TITLEBAR_H;
+        } else {
             clamp_float_geom(v, &v->float_geom);
         }
         sync_view_layer(v);
@@ -2537,7 +2750,7 @@ static void set_workspace_mode(struct cruor_output *out, enum ws_mode new_mode) 
     wl_list_for_each(v, &server->views, link) {
         if (!v->mapped || v->override_redirect || v->output != out || v->workspace != ws) continue;
         if (new_mode == WS_MODE_FLOAT) {
-            if (!v->floating && !v->fullscreen) {
+            if (!v->floating) {
                 if (v->float_geom.width < 120 || v->float_geom.height < 80) {
                     init_float_geom(v, 0, 0, false);
                 }
@@ -2568,8 +2781,9 @@ static void toggle_workspace_mode(struct cruor_output *out) {
 static void focus_next_output(struct cruor_server *server) {
     int count = wl_list_length(&server->outputs);
     if (count <= 1) return;
-    server->active_output_idx = (server->active_output_idx + 1) % count;
-    struct cruor_output *out = active_output(server);
+    struct cruor_output *cur = active_output(server);
+    struct cruor_output *out = next_output_after(server, cur);
+    server->active_out = out;
     if (out) {
         struct wlr_box ob = {0};
         wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
@@ -2626,11 +2840,7 @@ static bool run_action(struct cruor_server *server, const struct cruor_keybind *
         return true;
     case CRUOR_ACT_FULLSCREEN:
         if (server->focused_view) {
-            struct cruor_output *vo = view_output(server->focused_view);
-            server->focused_view->fullscreen = !server->focused_view->fullscreen;
-            if (vo) arrange_output_views(vo);
-            update_idle_inhibitors(server);
-            broadcast_ipc(server);
+            set_view_fullscreen(server->focused_view, !server->focused_view->fullscreen);
         }
         return true;
     case CRUOR_ACT_FOCUS_NEXT:
@@ -2751,6 +2961,8 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
         return;
     }
 
+    if (server->locked && kb->is_virtual) return;
+
     uint32_t keycode = ev->keycode + 8;
     struct xkb_state *xkb_st = kb->wlr_keyboard->xkb_state;
     const xkb_keysym_t *syms = NULL;
@@ -2758,7 +2970,7 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 
     for (int i = 0; i < nsyms; i++) {
         if (syms[i] >= XKB_KEY_XF86Switch_VT_1 && syms[i] <= XKB_KEY_XF86Switch_VT_12) {
-            if (server->session) {
+            if (!server->locked && server->session) {
                 unsigned vt = (unsigned)(syms[i] - XKB_KEY_XF86Switch_VT_1 + 1);
                 wlr_session_change_vt(server->session, vt);
             }
@@ -2808,6 +3020,7 @@ static void keyboard_handle_destroy(struct wl_listener *listener, void *data) {
 static void server_new_keyboard(struct cruor_server *server, struct wlr_input_device *dev) {
     struct wlr_keyboard *wlr_kb = wlr_keyboard_from_input_device(dev);
     struct cruor_keyboard *kb = calloc(1, sizeof(*kb));
+    if (!kb) return;
     kb->server = server;
     kb->wlr_keyboard = wlr_kb;
 
@@ -2876,6 +3089,7 @@ static void server_new_input(struct wl_listener *listener, void *data) {
 
 static void handle_new_vptr(struct wl_listener *listener, void *data) {
     struct cruor_server *server = wl_container_of(listener, server, new_vptr);
+    if (server->locked) return;
     struct wlr_virtual_pointer_v1_new_pointer_event *ev = data;
     struct wlr_input_device *dev = &ev->new_pointer->pointer.base;
     wlr_cursor_attach_input_device(server->cursor, dev);
@@ -2884,6 +3098,7 @@ static void handle_new_vptr(struct wl_listener *listener, void *data) {
 
 static void handle_new_vkb(struct wl_listener *listener, void *data) {
     struct cruor_server *server = wl_container_of(listener, server, new_vkb);
+    if (server->locked) return;
     struct wlr_virtual_keyboard_v1 *vkb = data;
     server_new_keyboard(server, &vkb->keyboard.base);
     struct cruor_keyboard *kb;
@@ -2968,25 +3183,70 @@ static void reset_cursor_mode(struct cruor_server *server) {
     }
     server->cursor_mode = CURSOR_PASSTHROUGH;
     server->grabbed_view = NULL;
+    server->split_out = NULL;
     server->wm_cursor_active = false;
+}
+
+static bool find_tile_split_x(struct cruor_output *out, double lx, double ly,
+                              int *out_ux, int *out_avail_w, int *out_gap) {
+    if (!out || out->ws_modes[out->current_ws] != WS_MODE_TILE) return false;
+    struct cruor_server *server = out->server;
+    int gap = server->theme.gap;
+    struct wlr_box a = out->usable_area;
+    int ux = a.x + gap;
+    int uy = a.y + gap;
+    int uw = a.width - 2 * gap;
+    int uh = a.height - 2 * gap;
+    if (uw <= 0 || uh <= 0 || ly < uy || ly > uy + uh) return false;
+
+    size_t n_tiled = 0;
+    struct cruor_view *v;
+    wl_list_for_each(v, &server->views, link) {
+        if (view_visible_on_output(v, out) && !view_is_floating(v) && !v->fullscreen) {
+            n_tiled++;
+        }
+    }
+    if (n_tiled < 2) return false;
+    size_t nmaster = (size_t)server->nmaster < n_tiled ? (size_t)server->nmaster : n_tiled;
+    if (nmaster >= n_tiled) return false;
+
+    int avail_w = uw - gap;
+    if (avail_w <= 0) return false;
+    float mr = out->ws_master_ratio[out->current_ws];
+    if (mr < 0.25f || mr > 0.85f) mr = server->master_ratio;
+    int master_w = (int)((float)avail_w * mr);
+    int lo = (int)((float)avail_w * 0.25f);
+    int hi = (int)((float)avail_w * 0.85f);
+    if (master_w < lo) master_w = lo;
+    if (master_w > hi) master_w = hi;
+
+    double split_x = (double)ux + (double)master_w + (double)gap * 0.5;
+    double tol = gap > 6 ? (double)gap * 0.5 + 4.0 : (gap <= 2 ? 4.0 : 5.0);
+    if (fabs(lx - split_x) <= tol) {
+        if (out_ux) *out_ux = ux;
+        if (out_avail_w) *out_avail_w = avail_w;
+        if (out_gap) *out_gap = gap;
+        return true;
+    }
+    return false;
 }
 
 static uint32_t border_resize_edges(const struct cruor_view *v, double lx, double ly) {
     if (!v || !view_is_floating(v) || v->fullscreen || v->maximized || v->override_redirect) return 0;
     int bw = view_border_width(v);
-    if (bw <= 0) return 0;
-    int m = bw > 4 ? bw : 5;
-    int corner = 14;
+    int inside = bw > 2 ? bw : 2;
+    int outside = 6;
+    int corner = 16;
     int fw = v->frame_w > 0 ? v->frame_w : v->geom.width;
     int fh = v->frame_h > 0 ? v->frame_h : v->geom.height;
     double x0 = v->geom.x, y0 = v->geom.y;
     double x1 = x0 + fw, y1 = y0 + fh;
-    if (lx < x0 - 2 || lx > x1 + 2 || ly < y0 - 2 || ly > y1 + 2) return 0;
+    if (lx < x0 - outside || lx > x1 + outside || ly < y0 - outside || ly > y1 + outside) return 0;
 
-    bool on_l = (lx <= x0 + m);
-    bool on_r = (lx >= x1 - m);
-    bool on_t = (ly <= y0 + m);
-    bool on_b = (ly >= y1 - m);
+    bool on_l = (lx <= x0 + inside);
+    bool on_r = (lx >= x1 - inside);
+    bool on_t = (ly <= y0 + inside);
+    bool on_b = (ly >= y1 - inside);
     if (!on_l && !on_r && !on_t && !on_b) return 0;
 
     uint32_t edges = 0;
@@ -3060,7 +3320,7 @@ static void move_view_to_output(struct cruor_view *v, struct cruor_output *dst) 
         wlr_foreign_toplevel_handle_v1_output_enter(v->foreign, dst->wlr_output);
     }
     notify_view_scale(v);
-    v->server->active_output_idx = output_index(v->server, dst);
+    v->server->active_out = dst;
 }
 
 static void btn_mark_consumed(struct cruor_server *server, uint32_t btn) {
@@ -3083,6 +3343,21 @@ static bool btn_take_consumed(struct cruor_server *server, uint32_t btn) {
 static void process_cursor_motion(struct cruor_server *server, uint32_t time_msec) {
     if (server->idle_notifier) {
         wlr_idle_notifier_v1_notify_activity(server->idle_notifier, server->seat);
+    }
+    if (server->cursor_mode == CURSOR_SPLIT_RESIZE && server->split_out) {
+        struct cruor_output *so = server->split_out;
+        if (server->split_avail_w > 0) {
+            float mr = (float)((server->cursor->x - (double)server->split_ux - (double)server->split_gap * 0.5) / (double)server->split_avail_w);
+            if (mr < 0.25f) mr = 0.25f;
+            if (mr > 0.85f) mr = 0.85f;
+            so->ws_master_ratio[so->current_ws] = mr;
+            int64_t now_ms = now_mono_ms();
+            if (now_ms - server->last_motion_cfg_ms >= 16) {
+                server->last_motion_cfg_ms = now_ms;
+                arrange_output_views(so);
+            }
+        }
+        return;
     }
     if (server->cursor_mode == CURSOR_MOVE && server->grabbed_view) {
         struct cruor_view *v = server->grabbed_view;
@@ -3194,6 +3469,15 @@ static void process_cursor_motion(struct cruor_server *server, uint32_t time_mse
         }
         if (point_in_titlebar(view, server->cursor->x, server->cursor->y, NULL)) {
             wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+            server->wm_cursor_active = true;
+            wlr_seat_pointer_clear_focus(server->seat);
+            return;
+        }
+    }
+    if (!server->locked && !ptr_locked && !layer) {
+        struct cruor_output *co = output_at_point(server, server->cursor->x, server->cursor->y);
+        if (find_tile_split_x(co, server->cursor->x, server->cursor->y, NULL, NULL, NULL)) {
+            wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "ew-resize");
             server->wm_cursor_active = true;
             wlr_seat_pointer_clear_focus(server->seat);
             return;
@@ -3337,8 +3621,10 @@ static void begin_interactive(struct cruor_view *v, enum cursor_mode mode, uint3
 
 static uint32_t nearest_resize_edges(struct cruor_view *v, double cx, double cy) {
     uint32_t edges = 0;
-    double mx = v->geom.x + v->geom.width * 0.5;
-    double my = v->geom.y + v->geom.height * 0.5;
+    int fw = v->frame_w > 0 ? v->frame_w : v->geom.width;
+    int fh = v->frame_h > 0 ? v->frame_h : v->geom.height;
+    double mx = v->geom.x + fw * 0.5;
+    double my = v->geom.y + fh * 0.5;
     edges |= (cx < mx) ? WLR_EDGE_LEFT : WLR_EDGE_RIGHT;
     edges |= (cy < my) ? WLR_EDGE_TOP : WLR_EDGE_BOTTOM;
     return edges;
@@ -3352,21 +3638,40 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
     }
 
     if (ev->state == WL_POINTER_BUTTON_STATE_RELEASED) {
+        if (server->cursor_mode == CURSOR_SPLIT_RESIZE && server->split_out) {
+            arrange_output_views(server->split_out);
+            reset_cursor_mode(server);
+            process_cursor_motion(server, ev->time_msec);
+            btn_take_consumed(server, ev->button);
+            return;
+        }
         if (server->cursor_mode != CURSOR_PASSTHROUGH && server->grabbed_view) {
             struct cruor_view *v = server->grabbed_view;
-            if (server->cursor_mode == CURSOR_MOVE) {
+            enum cursor_mode prev_mode = server->cursor_mode;
+            if (prev_mode == CURSOR_MOVE) {
                 struct cruor_output *dst = output_at_point(server, server->cursor->x, server->cursor->y);
                 if (dst && dst != v->output) {
                     move_view_to_output(v, dst);
                 }
-                if (!v->maximized) clamp_float_geom(v, &v->float_geom);
-            }
-            if (!v->maximized) {
+                if (!v->maximized) {
+                    struct wlr_box before = v->float_geom;
+                    clamp_float_geom(v, &v->float_geom);
+                    if (v->float_geom.x != before.x || v->float_geom.y != before.y) {
+                        view_configure_geom(v, v->float_geom.x, v->float_geom.y, v->float_geom.width, v->float_geom.height);
+                    }
+                }
+            } else if (!v->maximized) {
+                struct wlr_box before = v->float_geom;
                 clamp_float_geom(v, &v->float_geom);
-                view_configure_geom(v, v->float_geom.x, v->float_geom.y, v->float_geom.width, v->float_geom.height);
+                if (v->float_geom.x != before.x || v->float_geom.y != before.y ||
+                    v->float_geom.width != before.width || v->float_geom.height != before.height) {
+                    view_configure_geom(v, v->float_geom.x, v->float_geom.y, v->float_geom.width, v->float_geom.height);
+                } else {
+                    update_view_frame(v);
+                }
             }
             reset_cursor_mode(server);
-            wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+            process_cursor_motion(server, ev->time_msec);
             btn_take_consumed(server, ev->button);
             return;
         }
@@ -3392,9 +3697,31 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
         return;
     }
 
+    if (!layer && ev->button == BTN_LEFT) {
+        struct cruor_output *co = output_at_point(server, server->cursor->x, server->cursor->y);
+        int sux = 0, sav = 0, sgap = 0;
+        if (find_tile_split_x(co, server->cursor->x, server->cursor->y, &sux, &sav, &sgap)) {
+            btn_mark_consumed(server, ev->button);
+            server->cursor_mode = CURSOR_SPLIT_RESIZE;
+            server->split_out = co;
+            server->split_ux = sux;
+            server->split_avail_w = sav;
+            server->split_gap = sgap;
+            wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "ew-resize");
+            server->wm_cursor_active = true;
+            wlr_seat_pointer_clear_focus(server->seat);
+            return;
+        }
+    }
+
     if (view && !view->override_redirect) {
-        focus_view(view);
         bool on_popup = (surface && surface != view_surface(view));
+        int pre_btn = 0;
+        bool on_min_btn = (!on_popup && ev->button == BTN_LEFT &&
+                           !border_resize_edges(view, server->cursor->x, server->cursor->y) &&
+                           point_in_titlebar(view, server->cursor->x, server->cursor->y, &pre_btn) &&
+                           pre_btn == 3);
+        if (!on_min_btn) focus_view(view);
         struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
         uint32_t mods = kb ? wlr_keyboard_get_modifiers(kb) : 0;
         if (!on_popup && cruor_config_main_mod_active(&server->config, mods)) {
@@ -3637,6 +3964,7 @@ static void handle_new_ti(struct wl_listener *listener, void *data) {
     struct cruor_server *server = wl_container_of(listener, server, new_ti);
     struct wlr_text_input_v3 *wti = data;
     struct cruor_text_input *ti = calloc(1, sizeof(*ti));
+    if (!ti) return;
     ti->server = server;
     ti->ti = wti;
     ti->enable.notify = ti_handle_enable;
@@ -3728,6 +4056,10 @@ static void apply_output_rule(struct cruor_server *server, struct wlr_output *wl
     }
     const struct cruor_output_rule *r = exact ? exact : wild;
     if (!r) return;
+    if (r->disabled) {
+        wlr_output_state_set_enabled(state, false);
+        return;
+    }
     if (r->width > 0 && r->height > 0) {
         struct wlr_output_mode *best = NULL;
         struct wlr_output_mode *m;
@@ -3744,12 +4076,28 @@ static void apply_output_rule(struct cruor_server *server, struct wlr_output *wl
         else wlr_output_state_set_custom_mode(state, r->width, r->height, r->refresh_mhz);
     }
     if (r->scale >= 0.5f) wlr_output_state_set_scale(state, r->scale);
+    if (r->has_transform) wlr_output_state_set_transform(state, (enum wl_output_transform)r->transform);
     bool cur_vrr = (wlr_out->adaptive_sync_status == WLR_OUTPUT_ADAPTIVE_SYNC_ENABLED);
     if (r->vrr != cur_vrr) {
-        struct wlr_output_state vtest = *state;
-        wlr_output_state_set_adaptive_sync_enabled(&vtest, r->vrr);
-        if (wlr_output_test_state(wlr_out, &vtest)) {
-            wlr_output_state_set_adaptive_sync_enabled(state, r->vrr);
+        bool had_as = (state->committed & WLR_OUTPUT_STATE_ADAPTIVE_SYNC_ENABLED) != 0;
+        bool prev_as = state->adaptive_sync_enabled;
+        bool had_en = (state->committed & WLR_OUTPUT_STATE_ENABLED) != 0;
+        bool prev_en = state->enabled;
+        wlr_output_state_set_enabled(state, true);
+        wlr_output_state_set_adaptive_sync_enabled(state, r->vrr);
+        if (!wlr_output_test_state(wlr_out, state)) {
+            if (had_as) {
+                state->adaptive_sync_enabled = prev_as;
+            } else {
+                state->committed &= ~(uint32_t)WLR_OUTPUT_STATE_ADAPTIVE_SYNC_ENABLED;
+                state->adaptive_sync_enabled = false;
+            }
+        }
+        if (!had_en) {
+            state->committed &= ~(uint32_t)WLR_OUTPUT_STATE_ENABLED;
+            state->enabled = false;
+        } else {
+            state->enabled = prev_en;
         }
     }
     if (r->has_pos) {
@@ -3864,17 +4212,44 @@ static void output_mgr_apply_or_test(struct cruor_server *server, struct wlr_out
                 wl_list_for_each(cand, &server->outputs, link) {
                     if (cand->wlr_output == wlr_out) { disabled_out = cand; break; }
                 }
+                if (disabled_out && server->split_out == disabled_out) {
+                    reset_cursor_mode(server);
+                }
                 struct cruor_output *fb_out = active_output(server);
                 if (disabled_out && fb_out && fb_out != disabled_out) {
                     struct cruor_view *v;
                     wl_list_for_each(v, &server->views, link) {
                         if (v->output == disabled_out && !v->override_redirect) {
+                            if (v->foreign && disabled_out->wlr_output) {
+                                wlr_foreign_toplevel_handle_v1_output_leave(v->foreign, disabled_out->wlr_output);
+                            }
+                            bool was_floating = view_is_floating(v);
                             v->output = fb_out;
-                            if (!view_is_floating(v) && v->tree) {
-                                wlr_scene_node_reparent(&v->tree->node, fb_out->ws_trees[v->workspace]);
+                            if (!was_floating && v->tree) {
+                                sync_view_layer(v);
                                 wlr_scene_node_set_enabled(&v->tree->node, view_visible_on_output(v, fb_out));
                             }
+                            if (server->focused_view == v && !view_visible_on_output(v, fb_out)) {
+                                server->focused_view = NULL;
+                                deactivate_constraint(server);
+                                wlr_seat_keyboard_clear_focus(server->seat);
+                                update_ime_focus(server, NULL);
+                            }
+                            if (v->foreign && fb_out->wlr_output) {
+                                wlr_foreign_toplevel_handle_v1_output_enter(v->foreign, fb_out->wlr_output);
+                            }
+                            notify_view_scale(v);
                             sync_view_popup_tree(v);
+                        }
+                    }
+                } else if (disabled_out) {
+                    struct cruor_view *v;
+                    wl_list_for_each(v, &server->views, link) {
+                        if (v->output == disabled_out && server->focused_view == v) {
+                            server->focused_view = NULL;
+                            deactivate_constraint(server);
+                            wlr_seat_keyboard_clear_focus(server->seat);
+                            update_ime_focus(server, NULL);
                         }
                     }
                 }
@@ -3989,6 +4364,11 @@ static void output_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&out->request_state.link);
     wl_list_remove(&out->destroy.link);
     wl_list_remove(&out->link);
+    if (server->active_out == out) server->active_out = NULL;
+    if (server->split_out == out) {
+        server->split_out = NULL;
+        if (!server->shutting_down) reset_cursor_mode(server);
+    }
 
     if (server->shutting_down) {
         if (out->wall_buf) wlr_buffer_drop(out->wall_buf);
@@ -4003,10 +4383,14 @@ static void output_destroy(struct wl_listener *listener, void *data) {
             if (v->foreign && out->wlr_output) {
                 wlr_foreign_toplevel_handle_v1_output_leave(v->foreign, out->wlr_output);
             }
+            bool was_floating = view_is_floating(v);
             v->output = fallback;
             if (fallback) {
-                if (!v->override_redirect && !view_is_floating(v)) {
-                    wlr_scene_node_reparent(&v->tree->node, fallback->ws_trees[v->workspace]);
+                if ((!v->override_redirect && !was_floating && v->tree) ||
+                    (v->tree && v->tree->node.parent &&
+                     v->workspace >= 0 && v->workspace < NUM_WORKSPACES &&
+                     v->tree->node.parent == out->ws_trees[v->workspace])) {
+                    sync_view_layer(v);
                     wlr_scene_node_set_enabled(&v->tree->node, view_visible_on_output(v, fallback));
                 }
                 if (server->focused_view == v && !view_visible_on_output(v, fallback)) {
@@ -4036,6 +4420,15 @@ static void output_destroy(struct wl_listener *listener, void *data) {
         }
     }
     for (int i = 0; i < NUM_WORKSPACES; i++) {
+        if (out->ws_trees[i]) {
+            struct cruor_view *rv;
+            wl_list_for_each(rv, &server->views, link) {
+                if (rv->tree && rv->tree->node.parent == out->ws_trees[i]) {
+                    wlr_scene_node_reparent(&rv->tree->node, server->float_tree);
+                    wlr_scene_node_set_enabled(&rv->tree->node, false);
+                }
+            }
+        }
         if (out->ws_handles[i]) wlr_ext_workspace_handle_v1_destroy(out->ws_handles[i]);
         if (out->ws_trees[i]) wlr_scene_node_destroy(&out->ws_trees[i]->node);
     }
@@ -4067,20 +4460,20 @@ static int cmp_output_modes_desc(const void *a, const void *b) {
 static struct wlr_output_mode *pick_best_output_mode(struct wlr_output *wlr_out) {
     struct wlr_output_mode *pref = wlr_output_preferred_mode(wlr_out);
     if (pref) {
-        struct wlr_output_mode *best_pref_hz = NULL;
+        struct wlr_output_mode *best_pref = NULL;
         struct wlr_output_mode *m;
         wl_list_for_each(m, &wlr_out->modes, link) {
             if (m->width != pref->width || m->height != pref->height) continue;
-            if (best_pref_hz && m->refresh <= best_pref_hz->refresh) continue;
+            if (best_pref && m->refresh <= best_pref->refresh) continue;
             struct wlr_output_state test;
             wlr_output_state_init(&test);
             wlr_output_state_set_enabled(&test, true);
             wlr_output_state_set_mode(&test, m);
             bool ok = wlr_output_test_state(wlr_out, &test);
             wlr_output_state_finish(&test);
-            if (ok) best_pref_hz = m;
+            if (ok) best_pref = m;
         }
-        if (best_pref_hz) return best_pref_hz;
+        if (best_pref) return best_pref;
     }
     size_t count = (size_t)wl_list_length(&wlr_out->modes);
     if (count == 0) return pref;
@@ -4124,14 +4517,22 @@ static void server_new_output(struct wl_listener *listener, void *data) {
     bool has_pos = false;
     apply_output_rule(server, wlr_out, &state, &px, &py, &has_pos);
     if (!wlr_output_commit_state(wlr_out, &state)) {
+        struct wlr_output_mode *pref = wlr_output_preferred_mode(wlr_out);
+        wlr_log(WLR_ERROR, "output %s: commit failed for %dx%d@%.2fHz, falling back to preferred mode (%dx%d@%.2fHz)",
+                wlr_out->name,
+                mode ? mode->width : 0, mode ? mode->height : 0,
+                mode ? (double)mode->refresh / 1000.0 : 0.0,
+                pref ? pref->width : 0, pref ? pref->height : 0,
+                pref ? (double)pref->refresh / 1000.0 : 0.0);
         struct wlr_output_state fb;
         wlr_output_state_init(&fb);
         wlr_output_state_set_enabled(&fb, true);
         wlr_output_state_set_scale(&fb, 1.0f);
         wlr_output_state_set_adaptive_sync_enabled(&fb, false);
-        struct wlr_output_mode *pref = wlr_output_preferred_mode(wlr_out);
         if (pref) wlr_output_state_set_mode(&fb, pref);
-        wlr_output_commit_state(wlr_out, &fb);
+        if (!wlr_output_commit_state(wlr_out, &fb)) {
+            wlr_log(WLR_ERROR, "output %s: fallback commit to preferred mode also failed", wlr_out->name);
+        }
         wlr_output_state_finish(&fb);
     }
     wlr_output_state_finish(&state);
@@ -4140,6 +4541,7 @@ static void server_new_output(struct wl_listener *listener, void *data) {
     wlr_xcursor_manager_load(server->cursor_mgr, wlr_out->scale);
 
     struct cruor_output *out = calloc(1, sizeof(*out));
+    if (!out) return;
     out->server = server;
     out->wlr_output = wlr_out;
 
@@ -4152,8 +4554,7 @@ static void server_new_output(struct wl_listener *listener, void *data) {
     }
 
     if (server->ext_ws_mgr) {
-        out->ws_group = wlr_ext_workspace_group_handle_v1_create(
-            server->ext_ws_mgr, EXT_WORKSPACE_GROUP_HANDLE_V1_GROUP_CAPABILITIES_CREATE_WORKSPACE);
+        out->ws_group = wlr_ext_workspace_group_handle_v1_create(server->ext_ws_mgr, 0);
         wlr_ext_workspace_group_handle_v1_output_enter(out->ws_group, wlr_out);
         for (int i = 0; i < NUM_WORKSPACES; i++) {
             char name[16], id[80];
@@ -4302,6 +4703,7 @@ static void handle_lock_new_surface(struct wl_listener *listener, void *data) {
     struct cruor_server *server = wl_container_of(listener, server, lock_new_surface);
     struct wlr_session_lock_surface_v1 *lock_surf = data;
     struct cruor_lock_surface *ls = calloc(1, sizeof(*ls));
+    if (!ls) return;
     ls->server = server;
     ls->lock_surface = lock_surf;
     ls->scene_tree = wlr_scene_subsurface_tree_create(server->lock_tree, lock_surf->surface);
@@ -4396,6 +4798,7 @@ static void server_new_lock(struct wl_listener *listener, void *data) {
 
 static struct cruor_view *create_view(struct cruor_server *server, struct cruor_output *out) {
     struct cruor_view *v = calloc(1, sizeof(*v));
+    if (!v) return NULL;
     v->server = server;
     v->output = out;
     v->workspace = out ? out->current_ws : 0;
@@ -4618,10 +5021,7 @@ static void xdg_toplevel_req_max(struct wl_listener *listener, void *data) {
 static void xdg_toplevel_req_fs(struct wl_listener *listener, void *data) {
     (void)data;
     struct cruor_view *v = wl_container_of(listener, v, request_fullscreen);
-    v->fullscreen = v->xdg->requested.fullscreen;
-    if (v->output) arrange_output_views(v->output);
-    update_idle_inhibitors(v->server);
-    broadcast_ipc(v->server);
+    set_view_fullscreen(v, v->xdg->requested.fullscreen);
 }
 
 static void view_handle_set_meta(struct wl_listener *listener, void *data) {
@@ -4643,6 +5043,7 @@ static void server_new_xdg_toplevel(struct wl_listener *listener, void *data) {
     struct wlr_xdg_toplevel *xdg = data;
 
     struct cruor_view *v = create_view(server, active_output(server));
+    if (!v) return;
     v->is_xwayland = false;
     v->xdg = xdg;
     v->content = wlr_scene_xdg_surface_create(v->tree, xdg->base);
@@ -4738,6 +5139,7 @@ static void xdg_popup_destroy(struct wl_listener *listener, void *data) {
 
 static void attach_popup(struct cruor_server *server, struct wlr_xdg_popup *popup, struct wlr_scene_tree *parent_tree) {
     struct cruor_popup *p = calloc(1, sizeof(*p));
+    if (!p) return;
     p->server = server;
     p->xdg_popup = popup;
     if (parent_tree) {
@@ -4806,10 +5208,16 @@ static void deco_destroy(struct wl_listener *listener, void *data) {
     free(ctx);
 }
 
+static void handle_xdg_set_icon(struct wl_listener *listener, void *data) {
+    (void)listener;
+    (void)data;
+}
+
 static void server_new_xdg_deco(struct wl_listener *listener, void *data) {
     struct cruor_server *server = wl_container_of(listener, server, new_xdg_deco);
     struct wlr_xdg_toplevel_decoration_v1 *deco = data;
     struct deco_ctx *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx) return;
     ctx->deco = deco;
     ctx->view = find_view_by_xdg(server, deco->toplevel);
     if (ctx->view) ctx->view->deco_ctx = ctx;
@@ -4869,6 +5277,10 @@ static void layer_handle_unmap(struct wl_listener *listener, void *data) {
             focus_view(fv);
         } else {
             focus_next_on_output(active_output(l->server), 1);
+        }
+        if (l->layer_surface->surface == l->server->seat->keyboard_state.focused_surface) {
+            wlr_seat_keyboard_clear_focus(l->server->seat);
+            update_ime_focus(l->server, NULL);
         }
     }
 }
@@ -4937,6 +5349,7 @@ static void server_new_layer_surface(struct wl_listener *listener, void *data) {
     }
 
     struct cruor_layer *l = calloc(1, sizeof(*l));
+    if (!l) return;
     l->server = server;
     l->layer_surface = ls;
     l->tag.type = NODE_LAYER;
@@ -5021,7 +5434,13 @@ static void xwl_map(struct wl_listener *listener, void *data) {
         wlr_scene_node_set_enabled(&v->tree->node, true);
         wlr_scene_node_set_position(&v->tree->node, v->xwl->x, v->xwl->y);
         if (v->content) wlr_scene_node_set_position(&v->content->node, 0, 0);
-        if (wlr_xwayland_surface_override_redirect_wants_focus(v->xwl)) focus_view(v);
+        if (!v->server->locked && wlr_xwayland_surface_override_redirect_wants_focus(v->xwl)) {
+            struct wlr_keyboard *kb = wlr_seat_get_keyboard(v->server->seat);
+            if (kb && v->xwl->surface) {
+                wlr_seat_keyboard_notify_enter(v->server->seat, v->xwl->surface,
+                                               kb->keycodes, kb->num_keycodes, &kb->modifiers);
+            }
+        }
         return;
     }
     if (xwl_should_float(v->xwl)) v->floating = true;
@@ -5149,10 +5568,10 @@ static void xwl_req_configure(struct wl_listener *listener, void *data) {
         bool has_y = (ev->mask & XCB_CONFIG_WINDOW_Y) != 0;
         bool has_w = (ev->mask & XCB_CONFIG_WINDOW_WIDTH) != 0;
         bool has_h = (ev->mask & XCB_CONFIG_WINDOW_HEIGHT) != 0;
-        int bx = (v->mapped && !has_x) ? v->float_geom.x : (ev->x - bw);
-        int by = (v->mapped && !has_y) ? v->float_geom.y : (ev->y - bw - th);
-        int bwid = (v->mapped && !has_w) ? v->float_geom.width : (ev->width + 2 * bw);
-        int bhgt = (v->mapped && !has_h) ? v->float_geom.height : (ev->height + 2 * bw + th);
+        int bx = (!has_x) ? (v->mapped ? v->float_geom.x : (v->xwl->x - bw)) : (ev->x - bw);
+        int by = (!has_y) ? (v->mapped ? v->float_geom.y : (v->xwl->y - bw - th)) : (ev->y - bw - th);
+        int bwid = (!has_w) ? (v->mapped ? v->float_geom.width : (v->xwl->width + 2 * bw)) : (ev->width + 2 * bw);
+        int bhgt = (!has_h) ? (v->mapped ? v->float_geom.height : (v->xwl->height + 2 * bw + th)) : (ev->height + 2 * bw + th);
         struct wlr_box b = {bx, by, bwid, bhgt};
         clamp_float_geom(v, &b);
         int cw = b.width - 2 * bw;
@@ -5210,21 +5629,21 @@ static void xwl_req_max(struct wl_listener *listener, void *data) {
 static void xwl_req_fs(struct wl_listener *listener, void *data) {
     (void)data;
     struct cruor_view *v = wl_container_of(listener, v, request_fullscreen);
-    v->fullscreen = v->xwl->fullscreen;
-    if (v->output) arrange_output_views(v->output);
-    update_idle_inhibitors(v->server);
-    broadcast_ipc(v->server);
+    if (v->xwl) set_view_fullscreen(v, v->xwl->fullscreen);
 }
 
 static void xwl_handle_set_class(struct wl_listener *listener, void *data) {
     (void)data;
     struct cruor_view *v = wl_container_of(listener, v, set_class);
     view_sync_foreign(v);
+    update_view_frame(v);
+    if (v == v->server->focused_view) broadcast_ipc(v->server);
 }
 
 static void xwl_handle_set_hints(struct wl_listener *listener, void *data) {
     (void)data;
     struct cruor_view *v = wl_container_of(listener, v, set_hints);
+    if (!v->mapped) return;
     if (v->xwl && v->xwl->hints && (v->xwl->hints->flags & XCB_ICCCM_WM_HINT_X_URGENCY)) {
         if (v->output && v->workspace != v->output->current_ws) {
             v->output->urgent_mask |= (1u << v->workspace);
@@ -5238,7 +5657,7 @@ static void xwl_handle_set_size_hints(struct wl_listener *listener, void *data) 
     (void)data;
     struct cruor_view *v = wl_container_of(listener, v, set_size_hints);
     if (!v->mapped || v->override_redirect) return;
-    if (xwl_should_float(v->xwl) && !v->floating) {
+    if (!v->has_float_rule && xwl_should_float(v->xwl) && !v->floating) {
         v->floating = true;
         sync_view_layer(v);
     }
@@ -5249,7 +5668,7 @@ static void xwl_handle_set_window_type(struct wl_listener *listener, void *data)
     (void)data;
     struct cruor_view *v = wl_container_of(listener, v, set_window_type);
     if (!v->mapped || v->override_redirect) return;
-    if (xwl_should_float(v->xwl) && !v->floating) {
+    if (!v->has_float_rule && xwl_should_float(v->xwl) && !v->floating) {
         v->floating = true;
         sync_view_layer(v);
         if (v->output) arrange_output_views(v->output);
@@ -5484,7 +5903,7 @@ static void handle_ipc_cmd(struct cruor_server *server, int cfd, const char *lin
         reload_theme(server);
         send_ipc_line(server, cfd, "OK\n");
     } else if (strncmp(line, "wallpaper ", 10) == 0) {
-        char argbuf[512];
+        char argbuf[1024];
         snprintf(argbuf, sizeof(argbuf), "%s", line + 10);
         char *p1 = argbuf;
         while (*p1 == ' ') p1++;
@@ -5512,11 +5931,12 @@ static void handle_ipc_cmd(struct cruor_server *server, int cfd, const char *lin
             reload_wallpaper(server);
             send_ipc_line(server, cfd, "OK\n");
         } else {
-            char wpath[256] = {0}, wmode[16] = "fill", wout[64] = {0};
+            char wpath[512] = {0}, wmode[16] = "fill", wout[64] = {0};
             if (*p1 == '"') {
                 p1++;
                 size_t wi = 0;
                 bool closed = false;
+                bool too_long = false;
                 while (*p1) {
                     if (*p1 == '\\' && (p1[1] == '"' || p1[1] == '\\')) {
                         p1++;
@@ -5526,6 +5946,7 @@ static void handle_ipc_cmd(struct cruor_server *server, int cfd, const char *lin
                         break;
                     }
                     if (wi + 1 < sizeof(wpath)) wpath[wi++] = *p1;
+                    else too_long = true;
                     p1++;
                 }
                 wpath[wi] = '\0';
@@ -5533,17 +5954,37 @@ static void handle_ipc_cmd(struct cruor_server *server, int cfd, const char *lin
                     send_ipc_line(server, cfd, "ERROR unclosed quote in wallpaper command\n");
                     return;
                 }
+                if (too_long) {
+                    send_ipc_line(server, cfd, "ERROR wallpaper path too long\n");
+                    return;
+                }
                 while (*p1 == ' ') p1++;
             } else {
                 char *sp = strchr(p1, ' ');
+                size_t plen = sp ? (size_t)(sp - p1) : strlen(p1);
+                if (plen >= sizeof(wpath)) {
+                    send_ipc_line(server, cfd, "ERROR wallpaper path too long\n");
+                    return;
+                }
+                memcpy(wpath, p1, plen);
+                wpath[plen] = '\0';
                 if (sp) {
-                    *sp = '\0';
-                    snprintf(wpath, sizeof(wpath), "%.255s", p1);
                     p1 = sp + 1;
                     while (*p1 == ' ') p1++;
                 } else {
-                    snprintf(wpath, sizeof(wpath), "%.255s", p1);
                     p1 = "";
+                }
+            }
+            if (wpath[0] == '~' && (wpath[1] == '/' || wpath[1] == '\0')) {
+                const char *home = getenv("HOME");
+                if (home && *home) {
+                    char exp[512];
+                    int en = snprintf(exp, sizeof(exp), "%s%s", home, wpath + 1);
+                    if (en < 0 || (size_t)en >= sizeof(wpath)) {
+                        send_ipc_line(server, cfd, "ERROR wallpaper path too long\n");
+                        return;
+                    }
+                    memcpy(wpath, exp, (size_t)en + 1);
                 }
             }
             if (!wpath[0]) {
@@ -5581,31 +6022,86 @@ static void handle_ipc_cmd(struct cruor_server *server, int cfd, const char *lin
                     return;
                 }
             }
+            struct stat wsb;
+            bool have_wsb = (stat(wpath, &wsb) == 0);
             int test_w = 0, test_h = 0;
             struct wlr_buffer *test_buf = load_wallpaper_png(wpath, &test_w, &test_h);
             if (!test_buf) {
                 send_ipc_line(server, cfd, "ERROR invalid wallpaper image\n");
                 return;
             }
-            wlr_buffer_drop(test_buf);
             if (wout[0]) {
                 int idx = -1;
                 for (int i = 0; i < server->theme.n_wall_outputs; i++) {
                     if (strcmp(server->theme.wall_outputs[i].output, wout) == 0) { idx = i; break; }
                 }
-                if (idx < 0 && server->theme.n_wall_outputs < CRUOR_MAX_WALL_OUT) idx = server->theme.n_wall_outputs++;
-                if (idx >= 0) {
-                    snprintf(server->theme.wall_outputs[idx].output, sizeof(server->theme.wall_outputs[idx].output), "%s", wout);
-                    snprintf(server->theme.wall_outputs[idx].path, sizeof(server->theme.wall_outputs[idx].path), "%s", wpath);
-                    snprintf(server->theme.wall_outputs[idx].mode, sizeof(server->theme.wall_outputs[idx].mode), "%s", wmode);
-                    server->wall_out_ipc_override = true;
+                if (idx < 0) {
+                    if (server->theme.n_wall_outputs >= CRUOR_MAX_WALL_OUT) {
+                        wlr_buffer_drop(test_buf);
+                        send_ipc_line(server, cfd, "ERROR too many per-output wallpapers\n");
+                        return;
+                    }
+                    idx = server->theme.n_wall_outputs++;
                 }
+                snprintf(server->theme.wall_outputs[idx].output, sizeof(server->theme.wall_outputs[idx].output), "%s", wout);
+                snprintf(server->theme.wall_outputs[idx].path, sizeof(server->theme.wall_outputs[idx].path), "%s", wpath);
+                snprintf(server->theme.wall_outputs[idx].mode, sizeof(server->theme.wall_outputs[idx].mode), "%s", wmode);
+                server->wall_out_ipc_override = true;
+                struct cruor_output *co;
+                wl_list_for_each(co, &server->outputs, link) {
+                    if (co->wlr_output && strcmp(co->wlr_output->name, wout) == 0) {
+                        if (co->wall_buf) { wlr_buffer_drop(co->wall_buf); co->wall_buf = NULL; }
+                        if (strcmp(wmode, "tile") == 0) {
+                            co->wall_path[0] = '\0';
+                            co->wall_mode[0] = '\0';
+                            co->wall_w = 0;
+                            co->wall_h = 0;
+                            co->wall_scale = 0.0f;
+                        } else {
+                            co->wall_buf = test_buf;
+                            co->wall_w = test_w;
+                            co->wall_h = test_h;
+                            co->wall_scale = co->wlr_output->scale >= 1.0f ? co->wlr_output->scale : 1.0f;
+                            snprintf(co->wall_path, sizeof(co->wall_path), "%s", wpath);
+                            snprintf(co->wall_mode, sizeof(co->wall_mode), "%s", wmode);
+                            if (have_wsb) {
+                                co->wall_mtime = wsb.st_mtim;
+                                co->wall_size = wsb.st_size;
+                                co->wall_ino = wsb.st_ino;
+                            }
+                            test_buf = NULL;
+                        }
+                        apply_wallpaper_to_output(co);
+                        break;
+                    }
+                }
+                if (test_buf) wlr_buffer_drop(test_buf);
             } else {
                 snprintf(server->theme.wallpaper, sizeof(server->theme.wallpaper), "%s", wpath);
                 snprintf(server->theme.wallpaper_mode, sizeof(server->theme.wallpaper_mode), "%s", wmode);
                 server->wall_ipc_override = true;
+                if (strcmp(wmode, "tile") != 0) {
+                    if (server->wallpaper_buf) wlr_buffer_drop(server->wallpaper_buf);
+                    server->wallpaper_buf = test_buf;
+                    server->wallpaper_w = test_w;
+                    server->wallpaper_h = test_h;
+                    snprintf(server->wallpaper_path, sizeof(server->wallpaper_path), "%s", wpath);
+                    snprintf(server->wallpaper_mode, sizeof(server->wallpaper_mode), "%s", wmode);
+                    if (have_wsb) {
+                        server->wallpaper_mtime = wsb.st_mtim;
+                        server->wallpaper_size = wsb.st_size;
+                        server->wallpaper_ino = wsb.st_ino;
+                    }
+                    test_buf = NULL;
+                    struct cruor_output *co;
+                    wl_list_for_each(co, &server->outputs, link) {
+                        apply_wallpaper_to_output(co);
+                    }
+                } else {
+                    wlr_buffer_drop(test_buf);
+                    reload_wallpaper(server);
+                }
             }
-            reload_wallpaper(server);
             send_ipc_line(server, cfd, "OK\n");
         }
     } else if (strcmp(line, "toggle_mode") == 0) {
@@ -5897,8 +6393,7 @@ static int ipc_accept_event(int fd, uint32_t mask, void *data) {
                 int min_cnt = 0;
                 struct cruor_view *mv;
                 wl_list_for_each(mv, &server->views, link) {
-                    if (mv->mapped && !mv->override_redirect && mv->minimized &&
-                        mv->output == out && mv->workspace == out->current_ws) {
+                    if (mv->mapped && !mv->override_redirect && mv->minimized && mv->output == out) {
                         min_cnt++;
                     }
                 }
@@ -5968,6 +6463,21 @@ static int handle_sigterm(int sig, void *data) {
     return 0;
 }
 
+static bool cruor_global_filter(const struct wl_client *client, const struct wl_global *global, void *data) {
+    (void)client;
+    struct cruor_server *server = data;
+    if (server->locked) {
+        if ((server->screencopy_mgr && global == server->screencopy_mgr->global) ||
+            (server->data_ctl_mgr && global == server->data_ctl_mgr->global) ||
+            (server->ext_data_ctl_mgr && global == server->ext_data_ctl_mgr->global) ||
+            (server->vptr_mgr && global == server->vptr_mgr->global) ||
+            (server->vkb_mgr && global == server->vkb_mgr->global)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int main(int argc, char *argv[]) {
     wlr_log_init(WLR_INFO, NULL);
     const char *startup_cmd = NULL;
@@ -5987,7 +6497,10 @@ int main(int argc, char *argv[]) {
     cruor_config_load(&server.config);
     server.prev_default_mode = server.config.default_mode;
     server.theme_rev = 1;
-    server.tb_font = pango_font_description_from_string("DejaVu Sans Mono 9.5");
+    char tb_font_spec[112];
+    snprintf(tb_font_spec, sizeof(tb_font_spec), "%s 9.5",
+             server.theme.font[0] ? server.theme.font : "DejaVu Sans Mono");
+    server.tb_font = pango_font_description_from_string(tb_font_spec);
     server.master_ratio = server.config.master_ratio;
     server.nmaster = server.config.nmaster;
     struct cruor_rgba raw_bg = cruor_parse_hex(server.theme.bg_hex, 1.0f);
@@ -6018,10 +6531,11 @@ int main(int argc, char *argv[]) {
     server.compositor = wlr_compositor_create(server.wl_display, 6, server.renderer);
     wlr_subcompositor_create(server.wl_display);
     wlr_data_device_manager_create(server.wl_display);
-    wlr_data_control_manager_v1_create(server.wl_display);
-    wlr_ext_data_control_manager_v1_create(server.wl_display, 1);
+    server.data_ctl_mgr = wlr_data_control_manager_v1_create(server.wl_display);
+    server.ext_data_ctl_mgr = wlr_ext_data_control_manager_v1_create(server.wl_display, 1);
     wlr_primary_selection_v1_device_manager_create(server.wl_display);
-    wlr_screencopy_manager_v1_create(server.wl_display);
+    server.screencopy_mgr = wlr_screencopy_manager_v1_create(server.wl_display);
+    wl_display_set_global_filter(server.wl_display, cruor_global_filter, &server);
     wlr_viewporter_create(server.wl_display);
     wlr_fractional_scale_manager_v1_create(server.wl_display, 1);
     wl_list_init(&server.idle_inhibitors);
@@ -6122,6 +6636,13 @@ int main(int argc, char *argv[]) {
     server.xdg_deco = wlr_xdg_decoration_manager_v1_create(server.wl_display);
     server.new_xdg_deco.notify = server_new_xdg_deco;
     wl_signal_add(&server.xdg_deco->events.new_toplevel_decoration, &server.new_xdg_deco);
+    struct wlr_xdg_toplevel_icon_manager_v1 *icon_mgr = wlr_xdg_toplevel_icon_manager_v1_create(server.wl_display, 1);
+    if (icon_mgr) {
+        int icon_sizes[] = {16, 22, 24, 32, 48};
+        wlr_xdg_toplevel_icon_manager_v1_set_sizes(icon_mgr, icon_sizes, 5);
+        server.xdg_set_icon.notify = handle_xdg_set_icon;
+        wl_signal_add(&icon_mgr->events.set_icon, &server.xdg_set_icon);
+    }
 
     wl_list_init(&server.layers);
     server.layer_shell = wlr_layer_shell_v1_create(server.wl_display, 4);
@@ -6178,7 +6699,10 @@ int main(int argc, char *argv[]) {
     if (!wlr_backend_start(server.backend)) return 1;
 
     setenv("WAYLAND_DISPLAY", socket, 1);
-    wlr_log(WLR_INFO, "cruorwm 0.7.0 listening on WAYLAND_DISPLAY=%s", socket);
+    char pidbuf[32];
+    snprintf(pidbuf, sizeof(pidbuf), "%ld", (long)getpid());
+    setenv("CRUORWM_PID", pidbuf, 1);
+    wlr_log(WLR_INFO, "cruorwm %s listening on WAYLAND_DISPLAY=%s", CRUOR_VERSION, socket);
     if (startup_cmd) spawn_cmd(&server, startup_cmd);
     for (int i = 0; i < server.config.n_exec_once; i++) {
         spawn_cmd(&server, server.config.exec_once[i]);
@@ -6219,6 +6743,7 @@ int main(int argc, char *argv[]) {
     wl_list_remove(&server.new_xdg_toplevel.link);
     wl_list_remove(&server.new_xdg_popup.link);
     wl_list_remove(&server.new_xdg_deco.link);
+    if (server.xdg_set_icon.link.next) wl_list_remove(&server.xdg_set_icon.link);
     wl_list_remove(&server.new_layer_surface.link);
     wl_list_remove(&server.new_lock.link);
     struct cruor_idle_inhibitor *inh, *inh_tmp;
@@ -6262,6 +6787,7 @@ int main(int argc, char *argv[]) {
         wl_list_remove(&out->request_state.link);
         wl_list_remove(&out->destroy.link);
         wl_list_remove(&out->link);
+        if (server.active_out == out) server.active_out = NULL;
         for (int i = 0; i < NUM_WORKSPACES; i++) {
             if (out->ws_handles[i]) wlr_ext_workspace_handle_v1_destroy(out->ws_handles[i]);
             out->ws_handles[i] = NULL;

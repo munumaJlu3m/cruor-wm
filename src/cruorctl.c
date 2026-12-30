@@ -106,9 +106,22 @@ int main(int argc, char *argv[]) {
 
     if (strcmp(argv[1], "subscribe") == 0) {
         char buf[1024];
+        bool checked_first = false;
+        int sub_rc = 1;
         for (;;) {
-            ssize_t n = read(fd, buf, sizeof(buf));
+            ssize_t n = read(fd, buf, sizeof(buf) - 1);
             if (n > 0) {
+                buf[n] = '\0';
+                if (!checked_first) {
+                    checked_first = true;
+                    if (strncmp(buf, "ERROR", 5) == 0) {
+                        fwrite(buf, 1, (size_t)n, stderr);
+                        fflush(stderr);
+                        close(fd);
+                        return 1;
+                    }
+                    sub_rc = 0;
+                }
                 if (fwrite(buf, 1, (size_t)n, stdout) != (size_t)n || fflush(stdout) != 0) {
                     close(fd);
                     return 0;
@@ -121,7 +134,7 @@ int main(int argc, char *argv[]) {
             }
         }
         close(fd);
-        return 0;
+        return sub_rc;
     }
 
     bool expect_json = (strcmp(argv[1], "outputs") == 0 ||
@@ -135,7 +148,9 @@ int main(int argc, char *argv[]) {
         close(fd);
         return 1;
     }
-    int timeout_ms = 1000;
+    int timeout_ms = 4000;
+    bool timed_out = false;
+    bool got_eof = false;
     int rc = 1;
 
     for (;;) {
@@ -144,7 +159,10 @@ int main(int argc, char *argv[]) {
             if (errno == EINTR) continue;
             break;
         }
-        if (pr == 0) break;
+        if (pr == 0) {
+            timed_out = true;
+            break;
+        }
         if (len + 4096 >= cap) {
             if (cap >= MAX_REPLY_BYTES) {
                 fprintf(stderr, "cruorctl: reply exceeded %u bytes\n", MAX_REPLY_BYTES);
@@ -167,8 +185,25 @@ int main(int argc, char *argv[]) {
             break;
         }
         if (n == 0) {
-            if (len > 0 && strncmp(acc, "ERROR", 5) == 0) {
-                fprintf(stderr, "%s\n", acc);
+            got_eof = true;
+            if (len > 0) {
+                if (strncmp(acc, "ERROR", 5) == 0) {
+                    fprintf(stderr, "%s\n", acc);
+                    rc = 1;
+                } else if (expect_json ? (acc[0] == '{' || acc[0] == '[') :
+                           (strncmp(acc, "STATE ", 6) != 0 &&
+                            strncmp(acc, "OUTSTATE ", 9) != 0 &&
+                            strncmp(acc, "MIN ", 4) != 0 &&
+                            strncmp(acc, "OSD ", 4) != 0 &&
+                            strcmp(acc, "RELOAD") != 0)) {
+                    puts(acc);
+                    rc = 0;
+                } else {
+                    fprintf(stderr, "cruorctl: connection closed before %s response\n", argv[1]);
+                    rc = 1;
+                }
+            } else {
+                fprintf(stderr, "cruorctl: connection closed before %s response\n", argv[1]);
                 rc = 1;
             }
             break;
@@ -211,7 +246,7 @@ int main(int argc, char *argv[]) {
         acc[len] = '\0';
     }
 
-    if (rc != 0) {
+    if (rc != 0 && timed_out && !got_eof) {
         fprintf(stderr, "cruorctl: timed out waiting for %s response\n", argv[1]);
     }
     free(acc);

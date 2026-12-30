@@ -43,7 +43,7 @@ struct cruor_keybind {
     xkb_keysym_t sym;
     enum cruor_action act;
     int ws_idx;
-    char cmd[256];
+    char cmd[512];
 };
 
 struct cruor_window_rule {
@@ -64,6 +64,9 @@ struct cruor_output_rule {
     bool has_pos;
     float scale;
     bool vrr;
+    bool disabled;
+    int transform;
+    bool has_transform;
 };
 
 struct cruor_config {
@@ -97,7 +100,7 @@ struct cruor_config {
     struct cruor_output_rule output_rules[CRUOR_MAX_OUTPUT_RULES];
     int n_output_rules;
 
-    char exec_once[CRUOR_MAX_EXEC_ONCE][256];
+    char exec_once[CRUOR_MAX_EXEC_ONCE][512];
     int n_exec_once;
 };
 

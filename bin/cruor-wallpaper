@@ -84,6 +84,8 @@ def _parse_ppm(data: bytes) -> tuple[int, int, bytes]:
     w = int(next_tok())
     h = int(next_tok())
     maxval = int(next_tok())
+    if w <= 0 or h <= 0 or w > 8192 or h > 8192 or w * h * 3 > 256 * 1024 * 1024:
+        raise RuntimeError(f"Unsupported PPM dimensions: {w}x{h}")
     if maxval != 255:
         raise RuntimeError(f"Unsupported PPM maxval: {maxval}")
     if idx < n and data[idx] in b" \t\r\n":
@@ -112,34 +114,37 @@ def _png_dimensions(src: Path) -> tuple[int, int] | None:
 
 def _jpeg_dimensions(src: Path) -> tuple[int, int] | None:
     try:
-        data = src.read_bytes()
+        with src.open("rb") as fh:
+            if fh.read(2) != b"\xff\xd8":
+                return None
+            while True:
+                b = fh.read(1)
+                if not b:
+                    break
+                if b != b"\xff":
+                    continue
+                while b == b"\xff":
+                    b = fh.read(1)
+                    if not b:
+                        return None
+                marker = b[0]
+                if marker in (0x01, 0xD8, 0xD9) or (0xD0 <= marker <= 0xD7):
+                    continue
+                seg_hdr = fh.read(2)
+                if len(seg_hdr) < 2:
+                    break
+                seg_len = struct.unpack(">H", seg_hdr)[0]
+                if seg_len < 2:
+                    break
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3):
+                    sof = fh.read(5)
+                    if len(sof) < 5:
+                        break
+                    h, w = struct.unpack(">HH", sof[1:5])
+                    return w, h
+                fh.seek(seg_len - 2, os.SEEK_CUR)
     except OSError:
         return None
-    if len(data) < 4 or data[:2] != b"\xff\xd8":
-        return None
-    i = 2
-    n = len(data)
-    while i + 9 < n:
-        if data[i] != 0xFF:
-            i += 1
-            continue
-        while i < n and data[i] == 0xFF:
-            i += 1
-        if i >= n:
-            break
-        marker = data[i]
-        i += 1
-        if marker in (0xD8, 0xD9) or (0xD0 <= marker <= 0xD7):
-            continue
-        if i + 2 > n:
-            break
-        seg_len = struct.unpack(">H", data[i : i + 2])[0]
-        if marker in (0xC0, 0xC1, 0xC2, 0xC3) and i + 7 <= n:
-            h, w = struct.unpack(">HH", data[i + 3 : i + 7])
-            return w, h
-        if seg_len < 2:
-            break
-        i += seg_len
     return None
 
 
@@ -240,7 +245,7 @@ def _decode_png_rgb(data: bytes) -> tuple[int, int, bytes]:
     bpp = channels * bytes_per_sample
     stride = w * bpp
     expected = (stride + 1) * h
-    if expected > 160 * 1024 * 1024:
+    if expected > 280 * 1024 * 1024:
         raise RuntimeError(f"PNG decoded buffer too large ({expected // (1024 * 1024)} MiB)")
     dobj = zlib.decompressobj()
     raw = dobj.decompress(bytes(idat), expected + 1)
@@ -486,9 +491,42 @@ def _decode_to_rgb(src: Path, max_w: int, max_h: int) -> tuple[int, int, bytes] 
             w, h, px = _parse_ppm(res.stdout)
             return _downscale_rgb(px, w, h, max_w, max_h)
     if ext == ".png":
+        dims = _png_dimensions(src)
+        if dims is None or dims[0] <= 0 or dims[1] <= 0 or dims[0] > 8192 or dims[1] > 8192:
+            return None
         w, h, px = _decode_png_rgb(src.read_bytes())
         return _downscale_rgb(px, w, h, max_w, max_h)
     return None
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_copy(src: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{dest.name}.", dir=str(dest.parent))
+    os.close(fd)
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _convert_to_cached_png(src: Path, max_w: int, max_h: int, *, blur: bool = False) -> Path:
@@ -496,7 +534,7 @@ def _convert_to_cached_png(src: Path, max_w: int, max_h: int, *, blur: bool = Fa
     st = src.stat()
     tag = hashlib.sha256(f"{src.resolve()}|{st.st_size}|{st.st_mtime_ns}|{max_w}x{max_h}|blur={blur}".encode()).hexdigest()[:16]
     dest = WALL_CACHE / f"{tag}{'-blur' if blur else ''}.png"
-    if dest.is_file():
+    if dest.is_file() and dest.stat().st_size > 24:
         return dest
 
     if src.suffix.lower() == ".png" and not blur:
@@ -505,45 +543,95 @@ def _convert_to_cached_png(src: Path, max_w: int, max_h: int, *, blur: bool = Fa
             rgb_info = _decode_to_rgb(src, min(max_w, 8192), min(max_h, 8192))
             if rgb_info is not None:
                 w, h, px = rgb_info
-                dest.write_bytes(_encode_png(px, w, h))
+                _atomic_write_bytes(dest, _encode_png(px, w, h))
                 return dest
             raise RuntimeError(f"Invalid or corrupt PNG image: {src}")
         need_resize = dims[0] > max_w or dims[1] > max_h or dims[0] > 8192 or dims[1] > 8192
         if not need_resize:
-            shutil.copy2(src, dest)
+            _atomic_copy(src, dest)
             return dest
         if shutil.which("magick"):
-            r = subprocess.run(["magick", str(src), "-resize", f"{min(max_w, 8192)}x{min(max_h, 8192)}>", str(dest)], check=False)
-            if r.returncode == 0 and dest.is_file():
-                return dest
+            try:
+                tmp_out = dest.with_suffix(f".tmp-{os.getpid()}.png")
+                r = subprocess.run(
+                    ["magick", "-limit", "memory", "256MiB", "-limit", "map", "512MiB",
+                     str(src), "-resize", f"{min(max_w, 8192)}x{min(max_h, 8192)}>", str(tmp_out)],
+                    check=False, timeout=30,
+                )
+                if r.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 24:
+                    os.replace(tmp_out, dest)
+                    return dest
+                tmp_out.unlink(missing_ok=True)
+            except subprocess.TimeoutExpired:
+                tmp_out.unlink(missing_ok=True)
         rgb_info = _decode_to_rgb(src, min(max_w, 8192), min(max_h, 8192))
         if rgb_info is not None:
             w, h, px = rgb_info
-            dest.write_bytes(_encode_png(px, w, h))
+            _atomic_write_bytes(dest, _encode_png(px, w, h))
             return dest
         if dims[0] > 8192 or dims[1] > 8192:
             raise RuntimeError(
                 f"PNG dimensions {dims[0]}x{dims[1]} exceed 8192x8192 limit; install imagemagick, ffmpeg, or Pillow to downscale"
             )
-        shutil.copy2(src, dest)
+        _atomic_copy(src, dest)
         return dest
+
+    if blur and shutil.which("magick"):
+        tmp_out = dest.with_suffix(f".tmp-{os.getpid()}.png")
+        try:
+            r = subprocess.run(
+                ["magick", "-limit", "memory", "256MiB", "-limit", "map", "512MiB",
+                 str(src), "-resize", "320x180>", "-virtual-pixel", "edge", "-blur", "0x5", str(tmp_out)],
+                check=False, timeout=30,
+            )
+            if r.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 24:
+                os.replace(tmp_out, dest)
+                return dest
+            tmp_out.unlink(missing_ok=True)
+        except subprocess.TimeoutExpired:
+            tmp_out.unlink(missing_ok=True)
+
+    if blur and shutil.which("ffmpeg"):
+        tmp_out = dest.with_suffix(f".tmp-{os.getpid()}.png")
+        try:
+            r = subprocess.run(
+                [
+                    "ffmpeg", "-loglevel", "error", "-y", "-i", str(src),
+                    "-vf", "scale='min(320,iw)':'min(180,ih)':force_original_aspect_ratio=decrease,format=rgb24,gblur=sigma=5",
+                    str(tmp_out),
+                ],
+                check=False, timeout=30,
+            )
+            if r.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 24:
+                os.replace(tmp_out, dest)
+                return dest
+            tmp_out.unlink(missing_ok=True)
+        except subprocess.TimeoutExpired:
+            tmp_out.unlink(missing_ok=True)
 
     rgb_info = _decode_to_rgb(src, 320 if blur else max_w, 180 if blur else max_h)
     if rgb_info is not None:
         w, h, px = rgb_info
         if blur:
             px = _box_blur_rgb(px, w, h, radius=5)
-        dest.write_bytes(_encode_png(px, w, h))
+        _atomic_write_bytes(dest, _encode_png(px, w, h))
         return dest
 
     if shutil.which("magick"):
-        cmd = ["magick", str(src), "-resize", f"{min(max_w, 8192)}x{min(max_h, 8192)}>"]
+        tmp_out = dest.with_suffix(f".tmp-{os.getpid()}.png")
+        cmd = ["magick", "-limit", "memory", "256MiB", "-limit", "map", "512MiB",
+               str(src), "-resize", f"{min(max_w, 8192)}x{min(max_h, 8192)}>"]
         if blur:
             cmd += ["-blur", "0x12"]
-        cmd.append(str(dest))
-        r = subprocess.run(cmd, check=False)
-        if r.returncode == 0 and dest.is_file():
-            return dest
+        cmd.append(str(tmp_out))
+        try:
+            r = subprocess.run(cmd, check=False, timeout=30)
+            if r.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 24:
+                os.replace(tmp_out, dest)
+                return dest
+            tmp_out.unlink(missing_ok=True)
+        except subprocess.TimeoutExpired:
+            tmp_out.unlink(missing_ok=True)
 
     raise RuntimeError(
         f"Cannot convert {src.suffix} image (install libjpeg-turbo/djpeg for JPEG, or imagemagick/ffmpeg for PNG resize/WebP/AVIF)"
@@ -568,20 +656,75 @@ def _extract_palette_theme(src: Path) -> None:
     )
     lum = lambda c: 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
     sat = lambda c: (max(c) - min(c)) / (max(c) + 1.0)
-    colors = [avg(g) for g in ranked[:24]]
+    colors = [avg(g) for g in ranked[:32]]
     dark = min(colors, key=lum)
-    accent = max(colors, key=lambda c: sat(c) * (0.4 + 0.6 * (lum(c) / 255.0)))
+    accent = max(colors, key=lambda c: (sat(c) ** 1.5) * (0.45 + 0.55 * (lum(c) / 255.0)))
     scale = lambda c, f: (max(0, min(255, int(c[0] * f))), max(0, min(255, int(c[1] * f))), max(0, min(255, int(c[2] * f))))
     mix = lambda a, b, t: (int(a[0] * (1 - t) + b[0] * t), int(a[1] * (1 - t) + b[1] * t), int(a[2] * (1 - t) + b[2] * t))
     hx = lambda c: f"#{c[0]:02x}{c[1]:02x}{c[2]:02x}"
 
-    bg = scale(dark, 0.35)
-    bar_bg = mix(bg, accent, 0.08)
-    surface = mix(bg, accent, 0.16)
-    border_in = mix(bg, accent, 0.26)
-    border_ac = mix(accent, (255, 255, 255), 0.05)
+    def _srgb_lum(c: tuple[int, int, int]) -> float:
+        vals = []
+        for ch in c:
+            v = ch / 255.0
+            vals.append(v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * vals[0] + 0.7152 * vals[1] + 0.0722 * vals[2]
+
+    def _wcag_cr(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
+        la, lb = _srgb_lum(a), _srgb_lum(b)
+        return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+    def _lift_contrast(base: tuple[int, int, int], target: tuple[int, int, int], min_cr: float, start_t: float) -> tuple[int, int, int]:
+        t = start_t
+        while t < 0.99:
+            cand = mix(base, target, t)
+            if _wcag_cr(base, cand) >= min_cr:
+                return cand
+            t += 0.03
+        return mix(base, target, 1.0)
+
+    def _clamp_lum(c: tuple[int, int, int], lo: float, hi: float) -> tuple[int, int, int]:
+        l = _srgb_lum(c)
+        if l < lo:
+            if max(c) == 0:
+                return _lift_contrast((0, 0, 0), (255, 255, 255), (lo + 0.05) / 0.05, 0.03)
+            for step in range(1, 40):
+                cand = scale(c, 1.0 + step * 0.15)
+                if _srgb_lum(cand) >= lo or cand == (255, 255, 255):
+                    return cand
+        if l > hi:
+            f = 0.95
+            while f > 0.02:
+                cand = scale(c, f)
+                if _srgb_lum(cand) <= hi:
+                    return cand
+                f -= 0.04
+        return c
+
+    bg = _clamp_lum(scale(dark, 0.35), 0.008, 0.025)
+    bar_bg = _clamp_lum(mix(bg, accent, 0.10), 0.014, 0.036)
+    surface = _clamp_lum(mix(bg, accent, 0.18), 0.022, 0.055)
     fg = mix((232, 230, 234), accent, 0.10)
-    fg_dim = mix(bg, fg, 0.48)
+    if _wcag_cr(bar_bg, fg) < 10.0:
+        fg = _lift_contrast(bar_bg, (242, 240, 244), 10.0, 0.25)
+
+    # Ensure accent / active border stays vivid and distinct on both extreme dark & light wallpapers
+    border_ac = mix(accent, (255, 255, 255), 0.08)
+    if sat(accent) < 0.12 and _srgb_lum(border_ac) > 0.35:
+        border_ac = _clamp_lum(border_ac, 0.14, 0.30)
+    if _wcag_cr(bg, border_ac) < 3.2:
+        bright_hue = _clamp_lum(accent, 0.18, 0.55) if sat(accent) >= 0.12 else fg
+        border_ac = _lift_contrast(bg, bright_hue, 3.2, 0.35)
+    if _wcag_cr(bg, border_ac) < 3.2:
+        border_ac = _lift_contrast(bg, fg, 3.2, 0.35)
+
+    border_in = _lift_contrast(bg, accent, 1.48, 0.28)
+    if _wcag_cr(bg, border_in) < 1.48 or _wcag_cr(border_in, border_ac) < 1.8:
+        border_in = _lift_contrast(bg, fg, 1.48, 0.16)
+    if _wcag_cr(border_in, border_ac) < 1.8:
+        border_ac = _lift_contrast(border_in, (255, 255, 255), 2.0, 0.30)
+
+    fg_dim = _lift_contrast(bar_bg, fg, 4.5, 0.56)
 
     tdir = CFG_HOME / "cruor-wm" / "themes"
     tdir.mkdir(parents=True, exist_ok=True)
@@ -626,9 +769,10 @@ def _save_conf(png_path: str, mode: str, output: str = "", *, clear: bool = Fals
     kept: list[str] = []
     for ln in lines:
         s = ln.strip()
-        if not output and s.startswith(("wallpaper =", "wallpaper=", "wallpaper_mode =", "wallpaper_mode=")):
+        sl = s.lower()
+        if not output and sl.startswith(("wallpaper =", "wallpaper=", "wallpaper_mode =", "wallpaper_mode=")):
             continue
-        if clear and not output and s.startswith(("wallpaper_output =", "wallpaper_output=")):
+        if clear and not output and sl.startswith(("wallpaper_output =", "wallpaper_output=")):
             continue
         if output and s.startswith(("wallpaper_output =", "wallpaper_output=")):
             val = s.split("=", 1)[1].strip()
@@ -656,13 +800,13 @@ def _clear_swaylock_blur() -> None:
         _atomic_write(sc, "\n".join(kept) + ("\n" if kept else ""))
 
 
-def _update_swaylock_blur(blur_png: Path) -> None:
+def _update_swaylock_image(img_png: Path, scaling: str = "fill") -> None:
     sc = CFG_HOME / "swaylock" / "config"
     sc.parent.mkdir(parents=True, exist_ok=True)
     lines = sc.read_text(encoding="utf-8", errors="ignore").splitlines() if sc.is_file() else []
     lines = [ln for ln in lines if not ln.strip().startswith(("image=", "scaling="))]
-    lines.append(f"image={blur_png}")
-    lines.append("scaling=fill")
+    lines.append(f"image={img_png}")
+    lines.append(f"scaling={scaling}")
     _atomic_write(sc, "\n".join(lines) + "\n")
 
 
@@ -729,20 +873,31 @@ def main() -> int:
     mw, mh = _target_resolution(args.output)
     try:
         cached_png = _convert_to_cached_png(src, mw, mh, blur=False)
+        sock_env = os.environ.get("CRUORWM_SOCK", "")
+        if sock_env:
+            wm_running = Path(sock_env).is_socket()
+        else:
+            rt = os.environ.get("XDG_RUNTIME_DIR", f"/tmp/cruorwm-{os.getuid()}")
+            wm_running = (Path(rt) / "cruorwm.sock").is_socket()
         _save_conf(str(cached_png), args.mode, args.output)
-
         if args.theme:
             _extract_palette_theme(src)
-        elif shutil.which("cruorctl"):
+        if wm_running and shutil.which("cruorctl"):
             cmd = ["cruorctl", "wallpaper", str(cached_png), args.mode]
             if args.output:
                 cmd.append(args.output)
-            subprocess.run(cmd, check=False)
-
-        if args.blur:
+            res = subprocess.run(cmd, check=False, capture_output=True, text=True)
+            if res.returncode != 0:
+                err = (res.stderr or res.stdout or f"cruorctl failed (exit {res.returncode})").strip()
+                print(f"ERROR: {err}", file=sys.stderr)
+                return res.returncode or 1
+        if args.blur and not args.output:
             blur_png = _convert_to_cached_png(src, mw, mh, blur=True)
-            _update_swaylock_blur(blur_png)
+            _update_swaylock_image(blur_png, "fill")
             print(f"Updated swaylock blurred wallpaper: {blur_png}")
+        elif not args.output:
+            sw_mode = "fit" if args.mode == "fit" else ("stretch" if args.mode == "stretch" else ("center" if args.mode == "center" else ("tile" if args.mode == "tile" else "fill")))
+            _update_swaylock_image(cached_png, sw_mode)
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

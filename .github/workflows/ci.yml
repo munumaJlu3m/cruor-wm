@@ -17,24 +17,83 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             meson ninja-build pkg-config gcc \
             wayland-protocols libwayland-dev \
-            libwlroots-0.18-dev || true
-          sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libcairo2-dev libpango1.0-dev \
             libpixman-1-dev libdrm-dev libinput-dev libdbus-1-dev \
-            python3
+            libseat-dev libudev-dev libgbm-dev libegl-dev libgles-dev \
+            libdisplay-info-dev libliftoff-dev libvulkan-dev \
+            libxcb1-dev libxcb-composite0-dev libxcb-icccm4-dev \
+            libxcb-render-util0-dev libxcb-res0-dev libxcb-xinput-dev \
+            libxcb-ewmh-dev libxcb-errors-dev libxcb-xfixes0-dev \
+            liblcms2-dev glslang-tools hwdata git ca-certificates python3
 
       - name: Validate shell and Python scripts
         run: |
           sh -n bin/cruor-theme bin/cruor-wm-session bin/cruor-browser
-          python3 -m py_compile bin/cruor-wallpaper bin/cruor-settings
+          python3 -B -m py_compile bin/cruor-wallpaper bin/cruor-settings
 
-      - name: Configure and compile (when wlroots-0.20 is available)
+      - name: Build wlroots-0.20 (if missing) and compile cruor-wm with ASan/UBSan
         run: |
-          if pkg-config --exists wlroots-0.20; then
-            meson setup build --prefix=/usr --buildtype=debugoptimized -Dc_args='-Wall -Wextra'
-            meson compile -C build
-            timeout 10 env WLR_BACKENDS=headless WLR_RENDERER=pixman XDG_RUNTIME_DIR=/tmp/cruor-ci \
-              sh -c 'mkdir -p "$XDG_RUNTIME_DIR" && chmod 0700 "$XDG_RUNTIME_DIR" && ./build/cruorwm & PID=$!; sleep 1; WAYLAND_DISPLAY=wayland-0 ./build/cruorbar & BPID=$!; sleep 1; ./build/cruorctl outputs; ./build/cruorctl reload; kill -0 "$BPID"; kill -TERM "$BPID" "$PID"; wait "$PID"; rc=$?; wait "$BPID" 2>/dev/null || true; exit "$rc"'
-          else
-            echo "wlroots-0.20 not packaged on runner; skipping native compile"
+          if ! pkg-config --exists wlroots-0.20; then
+            git clone --depth 1 --branch 0.20.0 https://gitlab.freedesktop.org/wlroots/wlroots.git /tmp/wlroots
+            meson setup /tmp/wlroots/build /tmp/wlroots --prefix=/usr --buildtype=release -Dexamples=false -Dbackends=drm,libinput,x11,wayland
+            meson compile -C /tmp/wlroots/build
+            sudo meson install -C /tmp/wlroots/build
           fi
+          gcc -std=c99 -O1 -g -fsanitize=address,undefined -Wall -Wextra \
+            -Isrc -DWLR_USE_UNSTABLE -D_POSIX_C_SOURCE=200809L \
+            $(pkg-config --cflags wlroots-0.20 xkbcommon) \
+            -x c - src/theme.c src/config.c $(pkg-config --libs wlroots-0.20 xkbcommon) -o /tmp/test_parsers <<'EOF'
+          #include <assert.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <wlr/types/wlr_keyboard.h>
+          #include "theme.h"
+          #include "config.h"
+          int main(void) {
+              setenv("XDG_CONFIG_HOME", "/tmp/cruor-ci-cfg", 1);
+              system("rm -rf /tmp/cruor-ci-cfg && mkdir -p /tmp/cruor-ci-cfg/cruor-wm");
+              FILE *f = fopen("/tmp/cruor-ci-cfg/cruor-wm/theme.conf", "w");
+              assert(f);
+              fputs(
+                  "bg = #336699 # inline comment\n"
+                  "fg = \"#aabbcc\"\n"
+                  "bar_position = top # top bar\n"
+                  "bar_modules = # comment only\n"
+                  "bar_sep =  # comment only\n"
+                  "wallpaper = ~/my #pic.png # trailing comment\n",
+                  f);
+              fclose(f);
+              f = fopen("/tmp/cruor-ci-cfg/cruor-wm/cruorwm.conf", "w");
+              assert(f);
+              fputs(
+                  "mod = none\n"
+                  "bind = Mod+, exec, foo\n"
+                  "rule = bad, ws:-5\n",
+                  f);
+              fclose(f);
+              struct cruor_theme t;
+              assert(cruor_theme_load(&t));
+              assert(strcmp(t.bg_hex, "#336699") == 0);
+              assert(strcmp(t.fg_hex, "#aabbcc") == 0);
+              assert(t.bar_pos == 1);
+              assert(strcmp(t.bar_modules, "") == 0);
+              assert(strcmp(t.bar_sep, "") == 0);
+              assert(strstr(t.wallpaper, "my #pic.png") != NULL);
+              struct cruor_config c;
+              assert(cruor_config_load(&c));
+              assert(c.main_mod == 0);
+              assert(c.n_rules == 0);
+              c.main_mod = WLR_MODIFIER_LOGO | WLR_MODIFIER_ALT;
+              assert(!cruor_config_main_mod_active(&c, WLR_MODIFIER_LOGO));
+              assert(cruor_config_main_mod_active(&c, WLR_MODIFIER_LOGO | WLR_MODIFIER_ALT));
+              puts("PARSERS OK");
+              return 0;
+          }
+          EOF
+          /tmp/test_parsers
+          cc -std=c99 -Wall -Wextra -fsyntax-only -Isrc -D_POSIX_C_SOURCE=200809L src/cruorbar_sni.c
+          meson setup build --prefix=/usr --buildtype=debugoptimized -Dc_args='-Wall -Wextra' -Db_sanitize=address,undefined
+          meson compile -C build
+          timeout 10 env ASAN_OPTIONS=detect_leaks=0 WLR_BACKENDS=headless WLR_RENDERER=pixman XDG_RUNTIME_DIR=/tmp/cruor-ci \
+            sh -c 'mkdir -p "$XDG_RUNTIME_DIR" && chmod 0700 "$XDG_RUNTIME_DIR" && ./build/cruorwm & PID=$!; sleep 1; WAYLAND_DISPLAY=wayland-0 ./build/cruorbar & BPID=$!; sleep 1; ./build/cruorctl outputs; ./build/cruorctl reload; kill -0 "$BPID"; kill -TERM "$BPID" "$PID"; wait "$PID"; rc=$?; wait "$BPID" 2>/dev/null || true; exit "$rc"'

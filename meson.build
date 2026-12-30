@@ -1,5 +1,5 @@
 project('cruor-wm', 'c',
-  version: '0.7.3',
+  version: '0.7.4',
   license: 'MIT',
   default_options: [
     'c_std=c99',
@@ -8,7 +8,11 @@ project('cruor-wm', 'c',
   ],
 )
 
-add_project_arguments(['-DWLR_USE_UNSTABLE', '-D_POSIX_C_SOURCE=200809L'], language: 'c')
+add_project_arguments([
+  '-DWLR_USE_UNSTABLE',
+  '-D_POSIX_C_SOURCE=200809L',
+  '-DCRUOR_VERSION="@0@"'.format(meson.project_version()),
+], language: 'c')
 
 wlroots = dependency('wlroots-0.20')
 wayland_server = dependency('wayland-server')
@@ -136,6 +140,7 @@ install_data([
   'themes/dark-plum.conf',
   'themes/smoke-mauve.conf',
   'themes/ash-mono.conf',
+  'themes/pure-bw.conf',
 ], install_dir: join_paths(get_option('datadir'), 'cruor-wm', 'themes'))
 
 install_data('fastfetch/logo.txt',

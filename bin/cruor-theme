@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-SYS_THEME_DIR="/usr/share/cruor-wm/themes"
+SYS_THEME_DIR="${CRUOR_SYS_THEME_DIR:-/usr/share/cruor-wm/themes}"
 CFG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 USER_THEME_DIR="$CFG_HOME/cruor-wm/themes"
 WM_CFG="$CFG_HOME/cruor-wm"
@@ -19,6 +19,9 @@ QT6_CFG="$CFG_HOME/qt6ct"
 
 find_theme_file() {
     name="$1"
+    case "$name" in
+        ""|*"/"*|*".."*|.*) return 1 ;;
+    esac
     if [ -f "$USER_THEME_DIR/${name}.conf" ]; then
         printf '%s\n' "$USER_THEME_DIR/${name}.conf"
         return 0
@@ -217,12 +220,13 @@ write_qt_scheme() {
     c_act="$(hex_to_argb_ff "$border_active")"
     c_inact="$(hex_to_argb_ff "$border_inactive")"
     c_acc="$(hex_to_argb_ff "$accent")"
+    c_acc_fg="$(hex_to_argb_ff "$acc_fg")"
     c_fg="$(hex_to_argb_ff "$fg")"
     c_dim="$(hex_to_argb_ff "$fg_dim")"
 
     cat > "$qdir/colors/cruor.conf" <<EOF
 [ColorScheme]
-active_colors=${c_fg}, ${c_bar}, ${c_surf}, ${c_inact}, ${c_bg}, ${c_surf}, ${c_fg}, ${c_fg}, ${c_fg}, ${c_bg}, ${c_bg}, ${c_bg}, ${c_act}, ${c_fg}, ${c_acc}, ${c_acc}, ${c_bar}, ${c_fg}, ${c_bar}, ${c_fg}, ${c_dim}
+active_colors=${c_fg}, ${c_bar}, ${c_surf}, ${c_inact}, ${c_bg}, ${c_surf}, ${c_fg}, ${c_fg}, ${c_fg}, ${c_bg}, ${c_bg}, ${c_bg}, ${c_act}, ${c_acc_fg}, ${c_acc}, ${c_acc}, ${c_bar}, ${c_fg}, ${c_bar}, ${c_fg}, ${c_dim}
 disabled_colors=${c_dim}, ${c_bar}, ${c_surf}, ${c_inact}, ${c_bg}, ${c_surf}, ${c_dim}, ${c_dim}, ${c_dim}, ${c_bg}, ${c_bg}, ${c_bg}, ${c_surf}, ${c_dim}, ${c_dim}, ${c_dim}, ${c_bar}, ${c_dim}, ${c_bar}, ${c_dim}, ${c_dim}
 inactive_colors=${c_fg}, ${c_bar}, ${c_surf}, ${c_inact}, ${c_bg}, ${c_surf}, ${c_fg}, ${c_fg}, ${c_fg}, ${c_bg}, ${c_bg}, ${c_bg}, ${c_surf}, ${c_fg}, ${c_acc}, ${c_acc}, ${c_bar}, ${c_fg}, ${c_bar}, ${c_fg}, ${c_dim}
 EOF
@@ -256,6 +260,7 @@ EOF
 @define-color cruor_border_active ${border_active};
 @define-color cruor_border_inactive ${border_inactive};
 @define-color cruor_accent ${accent};
+@define-color cruor_accent_fg ${acc_fg};
 @define-color cruor_fg ${fg};
 @define-color cruor_fg_dim ${fg_dim};
 
@@ -264,7 +269,7 @@ EOF
 @define-color theme_base_color @cruor_bar;
 @define-color theme_text_color @cruor_fg;
 @define-color theme_selected_bg_color @cruor_border_active;
-@define-color theme_selected_fg_color @cruor_fg;
+@define-color theme_selected_fg_color @cruor_accent_fg;
 @define-color borders @cruor_border_inactive;
 @define-color window_bg_color @cruor_bg;
 @define-color window_fg_color @cruor_fg;
@@ -277,7 +282,7 @@ EOF
 @define-color popover_bg_color @cruor_bar;
 @define-color popover_fg_color @cruor_fg;
 @define-color accent_bg_color @cruor_accent;
-@define-color accent_fg_color @cruor_fg;
+@define-color accent_fg_color @cruor_accent_fg;
 @define-color accent_color @cruor_accent;
 
 window, .background, dialog {
@@ -290,19 +295,22 @@ headerbar, .titlebar, menubar, toolbar {
     border-bottom: 1px solid @cruor_border_inactive;
     box-shadow: none;
 }
-button {
+button:not(.circular):not(.toggle) {
     background-color: @cruor_surface;
     color: @cruor_fg;
     border: 1px solid @cruor_border_inactive;
     border-radius: 0;
     box-shadow: none;
 }
+switch, switch slider, check, radio {
+    border-radius: 999px;
+}
 button:hover {
     border-color: @cruor_border_active;
 }
 button:checked, button.suggested-action {
     background-color: @cruor_border_active;
-    color: @cruor_fg;
+    color: @cruor_accent_fg;
 }
 entry, textview, list, treeview {
     background-color: @cruor_bar;
@@ -315,7 +323,7 @@ entry:focus {
 }
 selection, *:selected {
     background-color: @cruor_border_active;
-    color: @cruor_fg;
+    color: @cruor_accent_fg;
 }
 scrollbar slider {
     background-color: @cruor_border_inactive;
@@ -402,8 +410,19 @@ apply_theme() {
         deep-cobalt) c4="#5580e0"; b4="#7da2f5"; c5="#8c78d4"; b5="#b09ef0" ;;
         dark-plum) c5="#b074c4"; b5="#ce96e0"; c1="#c45e88"; b1="#e082aa" ;;
         smoke-mauve) c5="#c466ae"; b5="#df8ac9"; c1="#cc5a8a"; b1="#e680ab" ;;
-        ash-mono) c1="#b86b72"; b1="#d48a90"; c2="#7fa886"; b2="#9fc4a6"; c3="#bfb07e"; b3="#d9cb9a"; c4="#7d96b3"; b4="#9db4cf"; c5="#a08cad"; b5="#beabd0"; c6="#7aa3a8"; b6="#9ac0c4" ;;
+        ash-mono) c1="#a4acb6"; b1="#c6cdd6"; c2="#8e96a0"; b2="#b0b8c2"; c3="#9aa2ac"; b3="#bcc4ce"; c4="#7f8791"; b4="#a2aab4"; c5="#949ca6"; b5="#b6bec8"; c6="#88909a"; b6="#aab2bc" ;;
+        pure-bw) c1="#ffffff"; b1="#ffffff"; c2="#d4d4d4"; b2="#e8e8e8"; c3="#c0c0c0"; b3="#dcdcdc"; c4="#a8a8a8"; b4="#c8c8c8"; c5="#b8b8b8"; b5="#d4d4d4"; c6="#9c9c9c"; b6="#bebebe" ;;
     esac
+    acc_fg="$fg"
+    fz_sel="$border_inactive"
+    fz_sel_fg="$fg"
+    fz_sel_match="$accent"
+    if [ "$name" = "pure-bw" ]; then
+        acc_fg="#000000"
+        fz_sel="#ffffff"
+        fz_sel_fg="#000000"
+        fz_sel_match="#000000"
+    fi
 
     if [ ! -f "$FOOT_CFG/foot.ini" ]; then
         cat > "$FOOT_CFG/foot.ini" <<EOF
@@ -440,7 +459,8 @@ icon-theme=Adwaita
 terminal=foot
 prompt="> "
 width=48
-lines=14
+lines=10
+dynamic-lines=true
 horizontal-pad=16
 vertical-pad=12
 inner-pad=6
@@ -450,9 +470,6 @@ width=2
 radius=0
 EOF
     fi
-    upsert_ini_keys "$FUZZEL_CFG/fuzzel.ini" "main" \
-        "icon-theme=Adwaita" \
-        "width=48"
     upsert_ini_keys "$FUZZEL_CFG/fuzzel.ini" "colors" \
         "background=$(hex_no_hash "$bar_bg")ff" \
         "text=$(hex_to_rgba_no_hash "$fg" ff)" \
@@ -460,9 +477,9 @@ EOF
         "input=$(hex_to_rgba_no_hash "$fg" ff)" \
         "placeholder=$(hex_to_rgba_no_hash "${fg_dim:-$fg}" ff)" \
         "match=$(hex_to_rgba_no_hash "$accent" ff)" \
-        "selection=$(hex_no_hash "$border_inactive")ff" \
-        "selection-text=$(hex_to_rgba_no_hash "$fg" ff)" \
-        "selection-match=$(hex_to_rgba_no_hash "$accent" ff)" \
+        "selection=$(hex_no_hash "$fz_sel")ff" \
+        "selection-text=$(hex_to_rgba_no_hash "$fz_sel_fg" ff)" \
+        "selection-match=$(hex_to_rgba_no_hash "$fz_sel_match" ff)" \
         "border=$(hex_no_hash "$border_active")ff"
 
     if [ ! -f "$MAKO_CFG/config" ]; then
@@ -489,10 +506,11 @@ line-color=00000000
 indicator-radius=80
 indicator-thickness=6
 indicator-idle-visible
+hide-keyboard-layout
 show-failed-attempts
 EOF
     fi
-    if ! grep -q '^indicator-idle-visible$' "$SWAYLOCK_CFG/config"; then
+    if ! grep -Eq '^indicator-idle-visible([[:space:]]|$)' "$SWAYLOCK_CFG/config"; then
         printf 'indicator-idle-visible\n' >> "$SWAYLOCK_CFG/config"
     fi
     upsert_ini_keys "$SWAYLOCK_CFG/config" "" \
@@ -503,8 +521,8 @@ EOF
         "bs-hl-color=$(hex_to_rgba_no_hash "$accent" ff)" \
         "text-color=$(hex_to_rgba_no_hash "$fg" ff)" \
         "separator-color=$(hex_to_rgba_no_hash "$surface" ff)" \
-        "layout-bg-color=00000000" \
-        "layout-border-color=00000000" \
+        "layout-bg-color=$(hex_to_rgba_no_hash "$bar_bg" cc)" \
+        "layout-border-color=$(hex_to_rgba_no_hash "$border_active" aa)" \
         "layout-text-color=$(hex_to_rgba_no_hash "$fg" ff)"
 
     cat > "$BTOP_CFG/cruor.theme" <<EOF
@@ -545,16 +563,6 @@ EOF
 # Theme colors: bg=${bg} bar_bg=${bar_bg} surface=${surface} accent=${accent} fg=${fg}
 EOF
 
-    cat > "$WM_CFG/limine-theme.conf" <<EOF
-# CruorLinux Limine palette snippet (${name})
-interface_branding_color: $(hex_no_hash "$accent")
-term_background: $(hex_no_hash "$bg")
-term_foreground: $(hex_no_hash "$fg")
-term_background_bright: $(hex_no_hash "$surface")
-term_foreground_bright: $(hex_no_hash "$fg")
-term_palette: $(hex_no_hash "$bar_bg");$(hex_no_hash "$accent");$(hex_no_hash "$border_active");$(hex_no_hash "$accent");$(hex_no_hash "$border_active");$(hex_no_hash "$accent");$(hex_no_hash "$fg_dim");$(hex_no_hash "$fg")
-EOF
-
     if [ "$apply_sys" -eq 1 ] && [ "$(id -u)" -eq 0 ]; then
         if [ -f /etc/ly/config.ini ]; then
             echo "ly 0.6.0: /etc/ly/config.ini left unchanged (ANSI indices only)." >&2
@@ -569,10 +577,12 @@ EOF
         burnt-amber|iron-rust|old-brass) ff_ansi="33" ;;
         dark-plum|smoke-mauve|dust-rose) ff_ansi="35" ;;
         ash-mono) ff_ansi="37" ;;
+        pure-bw) ff_ansi="97" ;;
         *) ff_ansi="31" ;;
     esac
 
-    cat > "$FASTFETCH_CFG/config.jsonc" <<EOF
+    if [ ! -f "$FASTFETCH_CFG/config.jsonc" ]; then
+        cat > "$FASTFETCH_CFG/config.jsonc" <<EOF
 {
   "\$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
   "logo": {
@@ -608,6 +618,7 @@ EOF
   ]
 }
 EOF
+    fi
 
     cat > "$LABWC_CFG/themerc-override" <<EOF
 border.width: $border_width
@@ -663,16 +674,71 @@ osd.border.width: 1
 osd.border.color: $border_active
 osd.label.text.color: $fg
 EOF
-    cp -f "$LABWC_CFG/themerc-override" "$LABWC_CFG/themerc"
+    [ -f "$LABWC_CFG/themerc" ] || cp -f "$LABWC_CFG/themerc-override" "$LABWC_CFG/themerc"
 
     if [ "$apply_sys" -eq 0 ]; then
-        sock="${CRUORWM_SOCK:-${XDG_RUNTIME_DIR:-/tmp/cruorwm-$(id -u)}/cruorwm.sock}"
-        if [ -S "$sock" ] && command -v cruorctl >/dev/null 2>&1; then
-            cruorctl reload >/dev/null 2>&1 || pkill -HUP cruorwm 2>/dev/null || true
-        else
-            pkill -HUP cruorwm 2>/dev/null || true
+        if command -v python3 >/dev/null 2>&1; then
+            python3 - "$bg" "$fg" "$bar_bg" "$c1" "$c2" "$c3" "$c4" "$c5" "$c6" "$fg_dim" "$b1" "$b2" "$b3" "$b4" "$b5" "$b6" <<'PY' 2>/dev/null || true
+import os, sys
+from pathlib import Path
+colors = [c.strip() for c in sys.argv[1:]]
+if len(colors) != 16 or not all(c.startswith("#") and len(c) in (4, 7) for c in colors):
+    raise SystemExit(0)
+bg, fg = colors[0], colors[1]
+seq = f"\033]11;{bg}\007\033]10;{fg}\007".encode()
+pal = [colors[2], colors[3], colors[4], colors[5], colors[6], colors[7], colors[8], fg,
+       colors[9], colors[10], colors[11], colors[12], colors[13], colors[14], colors[15], fg]
+for i, hx in enumerate(pal):
+    seq += f"\033]4;{i};{hx}\007".encode()
+uid = os.getuid()
+term_parents = {"foot", "footclient", "alacritty", "kitty", "st", "wezterm-gui", "ghostty", "xterm", "urxvt"}
+safe_pts = set()
+proc_dir = Path("/proc")
+if proc_dir.is_dir():
+    for entry in proc_dir.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            st = entry.stat()
+            if st.st_uid != uid:
+                continue
+            ppid = (entry / "stat").read_text(errors="ignore").rsplit(")", 1)[1].split()[1]
+            pcomm = (proc_dir / ppid / "comm").read_text(errors="ignore").strip()
+            if pcomm not in term_parents:
+                continue
+            tty = os.readlink(entry / "fd" / "0")
+            if tty.startswith("/dev/pts/"):
+                safe_pts.add(tty)
+        except (OSError, IndexError, ValueError):
+            continue
+for tty in sorted(safe_pts):
+    try:
+        st = os.stat(tty)
+        if st.st_uid != uid:
+            continue
+        fd = os.open(tty, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        try:
+            os.write(fd, seq)
+        finally:
+            os.close(fd)
+    except OSError:
+        continue
+PY
         fi
-        pkill -USR1 cruorbar 2>/dev/null || true
+        sock="${CRUORWM_SOCK:-${XDG_RUNTIME_DIR:-/tmp/cruorwm-$(id -u)}/cruorwm.sock}"
+        reloaded_wm=0
+        if [ -S "$sock" ] && command -v cruorctl >/dev/null 2>&1; then
+            if cruorctl reload >/dev/null 2>&1; then
+                reloaded_wm=1
+            else
+                pkill -x -HUP cruorwm 2>/dev/null || true
+            fi
+        else
+            pkill -x -HUP cruorwm 2>/dev/null || true
+        fi
+        if [ "$reloaded_wm" -eq 0 ]; then
+            pkill -x -USR1 cruorbar 2>/dev/null || true
+        fi
         if pgrep -x mako >/dev/null 2>&1 && command -v makoctl >/dev/null 2>&1; then
             makoctl reload >/dev/null 2>&1 || true
         fi

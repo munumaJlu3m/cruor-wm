@@ -72,7 +72,7 @@ static void copy_path(char *dst, size_t cap, const char *src) {
                 memcpy(dst, home, hlen);
                 memcpy(dst + hlen, clean + 1, rlen + 1);
             } else {
-                copy_str(dst, cap, home);
+                dst[0] = '\0';
             }
             return;
         }
@@ -156,6 +156,44 @@ static void set_wall_output(struct cruor_theme *t, const char *raw) {
     copy_str(t->wall_outputs[idx].mode, sizeof(t->wall_outputs[idx].mode), mode_buf);
 }
 
+static bool is_hex_color_token(const char *s) {
+    if (*s != '#') return false;
+    size_t n = 0;
+    while (isxdigit((unsigned char)s[1 + n])) n++;
+    char end = s[1 + n];
+    return (n == 3 || n == 4 || n == 6 || n == 8) &&
+           (end == '\0' || isspace((unsigned char)end));
+}
+
+static void strip_inline_comment(char *s) {
+    bool in_sq = false, in_dq = false, seen_content = false;
+    for (size_t i = 0; s[i]; i++) {
+        char c = s[i];
+        if (c == '\\' && in_dq && s[i + 1]) {
+            seen_content = true;
+            i++;
+            continue;
+        }
+        if (c == '\'' && !in_dq) {
+            seen_content = true;
+            in_sq = !in_sq;
+        } else if (c == '"' && !in_sq) {
+            seen_content = true;
+            in_dq = !in_dq;
+        } else if (c == '#' && !in_sq && !in_dq && (i == 0 || isspace((unsigned char)s[i - 1]))) {
+            bool starts_hex = (!seen_content && is_hex_color_token(s + i));
+            bool ends_or_ws = (s[i + 1] == '\0' || isspace((unsigned char)s[i + 1]));
+            if (!starts_hex && (!seen_content || ends_or_ws)) {
+                s[i] = '\0';
+                return;
+            }
+            seen_content = true;
+        } else if (!isspace((unsigned char)c)) {
+            seen_content = true;
+        }
+    }
+}
+
 void cruor_theme_defaults(struct cruor_theme *t) {
     memset(t, 0, sizeof(*t));
     copy_str(t->name, sizeof(t->name), "dark-wine");
@@ -163,10 +201,10 @@ void cruor_theme_defaults(struct cruor_theme *t) {
     copy_str(t->bar_bg_hex, sizeof(t->bar_bg_hex), "#120d10");
     copy_str(t->surface_hex, sizeof(t->surface_hex), "#1c1317");
     copy_str(t->border_active_hex, sizeof(t->border_active_hex), "#8b2232");
-    copy_str(t->border_inactive_hex, sizeof(t->border_inactive_hex), "#2a161b");
+    copy_str(t->border_inactive_hex, sizeof(t->border_inactive_hex), "#44242c");
     copy_str(t->accent_hex, sizeof(t->accent_hex), "#a83244");
     copy_str(t->fg_hex, sizeof(t->fg_hex), "#e6d5d8");
-    copy_str(t->fg_dim_hex, sizeof(t->fg_dim_hex), "#846d72");
+    copy_str(t->fg_dim_hex, sizeof(t->fg_dim_hex), "#9e858b");
     t->wallpaper[0] = '\0';
     copy_str(t->wallpaper_mode, sizeof(t->wallpaper_mode), "fill");
     t->gap = 8;
@@ -177,6 +215,8 @@ void cruor_theme_defaults(struct cruor_theme *t) {
     t->bar_show_cpu = true;
     copy_str(t->bar_modules, sizeof(t->bar_modules), "tray bat temp cpu ram clock");
     copy_str(t->bar_sep, sizeof(t->bar_sep), "");
+    copy_str(t->font, sizeof(t->font), "DejaVu Sans Mono");
+    copy_str(t->urgent_hex, sizeof(t->urgent_hex), "#e05555");
 }
 
 static int parse_bar_pos_val(const char *v) {
@@ -201,39 +241,46 @@ static bool parse_theme_file(struct cruor_theme *t, const char *path) {
         char *raw_v = eq + 1;
         size_t rlen = strlen(raw_v);
         while (rlen > 0 && (raw_v[rlen - 1] == '\n' || raw_v[rlen - 1] == '\r')) raw_v[--rlen] = '\0';
+        strip_inline_comment(raw_v);
         char *v = trim_ws(raw_v);
-        if (strcasecmp(k, "name") == 0) copy_str(t->name, sizeof(t->name), v);
-        else if (strcasecmp(k, "bg") == 0) copy_str(t->bg_hex, sizeof(t->bg_hex), v);
-        else if (strcasecmp(k, "bar_bg") == 0) copy_str(t->bar_bg_hex, sizeof(t->bar_bg_hex), v);
-        else if (strcasecmp(k, "surface") == 0) copy_str(t->surface_hex, sizeof(t->surface_hex), v);
-        else if (strcasecmp(k, "border_active") == 0) copy_str(t->border_active_hex, sizeof(t->border_active_hex), v);
-        else if (strcasecmp(k, "border_inactive") == 0) copy_str(t->border_inactive_hex, sizeof(t->border_inactive_hex), v);
-        else if (strcasecmp(k, "accent") == 0) copy_str(t->accent_hex, sizeof(t->accent_hex), v);
-        else if (strcasecmp(k, "fg") == 0) copy_str(t->fg_hex, sizeof(t->fg_hex), v);
-        else if (strcasecmp(k, "fg_dim") == 0) copy_str(t->fg_dim_hex, sizeof(t->fg_dim_hex), v);
+        if (strcasecmp(k, "name") == 0) copy_str(t->name, sizeof(t->name), strip_quotes(v));
+        else if (strcasecmp(k, "bg") == 0) copy_str(t->bg_hex, sizeof(t->bg_hex), strip_quotes(v));
+        else if (strcasecmp(k, "bar_bg") == 0) copy_str(t->bar_bg_hex, sizeof(t->bar_bg_hex), strip_quotes(v));
+        else if (strcasecmp(k, "surface") == 0) copy_str(t->surface_hex, sizeof(t->surface_hex), strip_quotes(v));
+        else if (strcasecmp(k, "border_active") == 0) copy_str(t->border_active_hex, sizeof(t->border_active_hex), strip_quotes(v));
+        else if (strcasecmp(k, "border_inactive") == 0) copy_str(t->border_inactive_hex, sizeof(t->border_inactive_hex), strip_quotes(v));
+        else if (strcasecmp(k, "accent") == 0) copy_str(t->accent_hex, sizeof(t->accent_hex), strip_quotes(v));
+        else if (strcasecmp(k, "fg") == 0) copy_str(t->fg_hex, sizeof(t->fg_hex), strip_quotes(v));
+        else if (strcasecmp(k, "fg_dim") == 0) copy_str(t->fg_dim_hex, sizeof(t->fg_dim_hex), strip_quotes(v));
+        else if (strcasecmp(k, "urgent") == 0) copy_str(t->urgent_hex, sizeof(t->urgent_hex), strip_quotes(v));
+        else if (strcasecmp(k, "font") == 0 && *v) copy_str(t->font, sizeof(t->font), strip_quotes(v));
         else if (strcasecmp(k, "wallpaper") == 0) copy_path(t->wallpaper, sizeof(t->wallpaper), v);
         else if (strcasecmp(k, "wallpaper_mode") == 0) normalize_wall_mode(t->wallpaper_mode, sizeof(t->wallpaper_mode), strip_quotes(v));
         else if (strcasecmp(k, "wallpaper_output") == 0) set_wall_output(t, v);
         else if (strcasecmp(k, "gap") == 0) t->gap = atoi(v);
         else if (strcasecmp(k, "border_width") == 0) t->border_width = atoi(v);
         else if (strcasecmp(k, "bar_height") == 0) t->bar_height = atoi(v);
-        else if (strcasecmp(k, "bar_position") == 0) t->bar_pos = parse_bar_pos_val(v);
+        else if (strcasecmp(k, "bar_position") == 0) t->bar_pos = parse_bar_pos_val(strip_quotes(v));
         else if (strcasecmp(k, "bar_size") == 0) t->bar_size = atoi(v);
-        else if (strcasecmp(k, "bar_modules") == 0) copy_str(t->bar_modules, sizeof(t->bar_modules), v);
+        else if (strcasecmp(k, "bar_modules") == 0) copy_str(t->bar_modules, sizeof(t->bar_modules), strip_quotes(v));
         else if (strcasecmp(k, "bar_sep") == 0) {
-            char *sp = eq + 1;
-            if (*sp == ' ' && sp[1] != '\0') {
-                char *chk = sp;
-                size_t sl = strlen(sp);
-                if (sl >= 2 && ((chk[0] == '"' && chk[sl - 1] == '"') || (chk[0] == '\'' && chk[sl - 1] == '\''))) {
-                    sp = strip_quotes(sp);
-                }
-                if (sp[0] == ' ' && (sp[1] == '"' || sp[1] == '\'')) sp = strip_quotes(sp);
-                else if (sp == eq + 1) sp++;
+            if (!*v) {
+                t->bar_sep[0] = '\0';
             } else {
-                sp = strip_quotes(sp);
+                char *sp = raw_v;
+                char *lead = sp;
+                while (*lead && isspace((unsigned char)*lead)) lead++;
+                size_t ll = strlen(lead);
+                while (ll > 0 && isspace((unsigned char)lead[ll - 1])) lead[--ll] = '\0';
+                if (ll >= 2 && ((lead[0] == '"' && lead[ll - 1] == '"') || (lead[0] == '\'' && lead[ll - 1] == '\''))) {
+                    lead[ll - 1] = '\0';
+                    lead++;
+                    copy_str(t->bar_sep, sizeof(t->bar_sep), lead);
+                } else {
+                    if (*sp == ' ') sp++;
+                    copy_str(t->bar_sep, sizeof(t->bar_sep), sp);
+                }
             }
-            copy_str(t->bar_sep, sizeof(t->bar_sep), sp);
         }
         else if (strcasecmp(k, "bar_show_cpu") == 0) {
             t->bar_show_cpu = (strcasecmp(v, "true") == 0 || strcasecmp(v, "yes") == 0 ||
