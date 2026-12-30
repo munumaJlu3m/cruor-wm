@@ -1556,12 +1556,13 @@ static void render_horizontal(struct bar_output *bo, cairo_t *cr, PangoLayout *l
     int ws_occ_y = is_top ? 1 : (bo->height - 2);
 
     for (int i = 0; i < NUM_WS; i++) {
-        char wlabel[16];
-        snprintf(wlabel, sizeof(wlabel), "%d", i + 1);
-        int bw = 24;
         bool active = (cur_ws == i + 1);
         bool occ = ((occ_mask & (1u << i)) != 0);
         bool urg = ((urg_mask & (1u << i)) != 0);
+        if (!active && !occ && !urg) continue;
+        char wlabel[16];
+        snprintf(wlabel, sizeof(wlabel), "%d", i + 1);
+        int bw = 24;
 
         if (active) {
             set_hex_src(cr, st->theme.surface_hex, 1.0);
@@ -1813,12 +1814,13 @@ static void render_vertical(struct bar_output *bo, cairo_t *cr, PangoLayout *lay
 
     if (st->font_main) pango_layout_set_font_description(layout, st->font_main);
     for (int i = 0; i < NUM_WS; i++) {
-        char wlabel[16];
-        snprintf(wlabel, sizeof(wlabel), "%d", i + 1);
-        int wh = 28;
         bool active = (cur_ws == i + 1);
         bool occ = ((occ_mask & (1u << i)) != 0);
         bool urg = ((urg_mask & (1u << i)) != 0);
+        if (!active && !occ && !urg) continue;
+        char wlabel[16];
+        snprintf(wlabel, sizeof(wlabel), "%d", i + 1);
+        int wh = 28;
 
         if (active) {
             set_hex_src(cr, st->theme.surface_hex, 1.0);

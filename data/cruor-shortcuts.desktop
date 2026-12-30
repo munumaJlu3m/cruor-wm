@@ -6,3 +6,4 @@ Icon=cruor-shortcuts
 Terminal=false
 Type=Application
 Categories=Utility;Settings;
+NoDisplay=true

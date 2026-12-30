@@ -6,3 +6,4 @@ Icon=cruor-theme
 Terminal=false
 Type=Application
 Categories=Settings;DesktopSettings;
+NoDisplay=true

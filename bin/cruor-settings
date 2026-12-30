@@ -323,6 +323,7 @@ def _run_menu() -> int:
             "Bar Position",
             "Bar Modules",
             "Keyboard Layout",
+            "Shortcuts",
         ]
         if has_min:
             entries.append("Restore Window")
@@ -371,6 +372,9 @@ def _run_menu() -> int:
                     kept_opts = [o for o in kept_opts if not o.startswith("grp:")]
                 _set_conf_kv("kb_layout", lay, reload_wm=False)
                 _set_conf_kv("kb_options", ",".join(kept_opts))
+        elif choice == "Shortcuts":
+            if shutil.which("cruor-shortcuts"):
+                subprocess.run(["cruor-shortcuts"], check=False)
         elif choice == "Restore Window":
             _menu_restore_minimized()
             return 0
