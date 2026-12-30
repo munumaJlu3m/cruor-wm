@@ -244,6 +244,7 @@ struct cruor_view {
     struct wl_listener set_hints;
     struct wl_listener set_size_hints;
     struct wl_listener set_window_type;
+    struct wl_listener content_destroy;
 #endif
 };
 
@@ -278,6 +279,7 @@ struct cruor_lock_surface {
     bool focused;
     struct wl_listener commit;
     struct wl_listener destroy;
+    struct wl_listener scene_destroy;
 };
 
 struct cruor_text_input {
@@ -4991,6 +4993,16 @@ static void lock_surface_commit(struct wl_listener *listener, void *data) {
     }
 }
 
+static void lock_surface_scene_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct cruor_lock_surface *ls = wl_container_of(listener, ls, scene_destroy);
+    if (ls->scene_destroy.link.next) {
+        wl_list_remove(&ls->scene_destroy.link);
+        ls->scene_destroy.link.next = NULL;
+    }
+    ls->scene_tree = NULL;
+}
+
 static void lock_surface_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct cruor_lock_surface *ls = wl_container_of(listener, ls, destroy);
@@ -5000,7 +5012,15 @@ static void lock_surface_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&ls->commit.link);
     wl_list_remove(&ls->destroy.link);
     wl_list_remove(&ls->link);
-    if (ls->scene_tree) wlr_scene_node_destroy(&ls->scene_tree->node);
+    if (ls->scene_destroy.link.next) {
+        wl_list_remove(&ls->scene_destroy.link);
+        ls->scene_destroy.link.next = NULL;
+    }
+    if (ls->scene_tree) {
+        struct wlr_scene_tree *old = ls->scene_tree;
+        ls->scene_tree = NULL;
+        wlr_scene_node_destroy(&old->node);
+    }
     free(ls);
     if (had_kb && server->locked && !server->shutting_down) {
         struct cruor_lock_surface *other;
@@ -5026,6 +5046,10 @@ static void handle_lock_new_surface(struct wl_listener *listener, void *data) {
     ls->server = server;
     ls->lock_surface = lock_surf;
     ls->scene_tree = wlr_scene_subsurface_tree_create(server->lock_tree, lock_surf->surface);
+    if (ls->scene_tree) {
+        ls->scene_destroy.notify = lock_surface_scene_destroy;
+        wl_signal_add(&ls->scene_tree->node.events.destroy, &ls->scene_destroy);
+    }
     struct wlr_box box = {0};
     wlr_output_layout_get_box(server->output_layout, lock_surf->output, &box);
     if (box.width > 0 && box.height > 0) {
@@ -5879,10 +5903,33 @@ static void xwl_unmap(struct wl_listener *listener, void *data) {
     broadcast_ipc(v->server);
 }
 
+static void xwl_content_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct cruor_view *v = wl_container_of(listener, v, content_destroy);
+    if (v->content_destroy.link.next) {
+        wl_list_remove(&v->content_destroy.link);
+        v->content_destroy.link.next = NULL;
+    }
+    v->content = NULL;
+}
+
 static void xwl_associate(struct wl_listener *listener, void *data) {
     (void)data;
     struct cruor_view *v = wl_container_of(listener, v, associate);
+    if (v->content_destroy.link.next) {
+        wl_list_remove(&v->content_destroy.link);
+        v->content_destroy.link.next = NULL;
+    }
+    if (v->content) {
+        struct wlr_scene_tree *old = v->content;
+        v->content = NULL;
+        wlr_scene_node_destroy(&old->node);
+    }
     v->content = wlr_scene_subsurface_tree_create(v->tree, v->xwl->surface);
+    if (v->content) {
+        v->content_destroy.notify = xwl_content_destroy;
+        wl_signal_add(&v->content->node.events.destroy, &v->content_destroy);
+    }
     v->map.notify = xwl_map;
     wl_signal_add(&v->xwl->surface->events.map, &v->map);
     v->unmap.notify = xwl_unmap;
@@ -5904,6 +5951,15 @@ static void xwl_dissociate(struct wl_listener *listener, void *data) {
     struct cruor_view *parent = v->swallowed_parent;
     unswallow_for_child(v);
     if (v == v->server->grabbed_view) reset_cursor_mode(v->server);
+    if (v->override_redirect && v->xwl && v->xwl->surface && !v->server->shutting_down &&
+        v->server->seat->keyboard_state.focused_surface == v->xwl->surface) {
+        struct cruor_view *fb = mru_candidate(v->output ? v->output : active_output(v->server), v);
+        if (fb && fb->mapped) focus_view(fb);
+        else {
+            wlr_seat_keyboard_clear_focus(v->server->seat);
+            update_ime_focus(v->server, NULL);
+        }
+    }
     if (v == v->server->focused_view && !v->server->shutting_down) {
         v->server->focused_view = NULL;
         deactivate_constraint(v->server);
@@ -5919,9 +5975,14 @@ static void xwl_dissociate(struct wl_listener *listener, void *data) {
         wl_list_remove(&v->unmap.link);
         v->xwl_surface_bound = false;
     }
+    if (v->content_destroy.link.next) {
+        wl_list_remove(&v->content_destroy.link);
+        v->content_destroy.link.next = NULL;
+    }
     if (v->content) {
-        wlr_scene_node_destroy(&v->content->node);
+        struct wlr_scene_tree *old = v->content;
         v->content = NULL;
+        wlr_scene_node_destroy(&old->node);
     }
     if (v->output) arrange_output_views(v->output);
     update_idle_inhibitors(v->server);
@@ -6060,6 +6121,10 @@ static void xwl_destroy(struct wl_listener *listener, void *data) {
         wl_list_remove(&v->map.link);
         wl_list_remove(&v->unmap.link);
         v->xwl_surface_bound = false;
+    }
+    if (v->content_destroy.link.next) {
+        wl_list_remove(&v->content_destroy.link);
+        v->content_destroy.link.next = NULL;
     }
     wl_list_remove(&v->associate.link);
     wl_list_remove(&v->dissociate.link);
